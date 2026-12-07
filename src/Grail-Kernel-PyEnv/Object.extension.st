@@ -1817,6 +1817,8 @@ Object class >> ___grailInitSubclass___: kwargs [
 	needs to."
 
 	| sup sel instOwner metaOwner found meth assigned kw supplier |
+	"The class body has run, so its binding order is done with."
+	self ___classBodyCloseBindingRecord___.
 	"A ``metaclass='' that is no class takes every class keyword for its own
 	call, and CPython runs this chain only inside the type.__new__ that call
 	may reach, with what it forwards there -- so the keywords are stashed for
@@ -3433,6 +3435,9 @@ Object class >> ___grailNsBind___: aName [
 	corpus that does not name a metaclass with __prepare__."
 
 	| ns v |
+	"The def or class takes its place in the body's binding order, which is
+	what the body's locals() reports (___classBodyBindingOrder___)."
+	self ___classBodyNoteBinding___: aName.
 	ns := self ___grailPendingNamespace___.
 	ns isNil ifTrue: [^ self].
 	"A name the class cannot answer is skipped rather than raising.  The emit
@@ -3634,11 +3639,17 @@ Object class >> ___grailNsStore___: aName value: aValue [
 	enum.EnumDict does for a reused member name -- and is the behaviour this
 	whole path exists to make reachable."
 
-	| ns |
+	| ns v |
 	ns := self ___grailPendingNamespace___.
-	ns isNil ifTrue: [^ aValue].
-	ns @env1:__setitem__: aName @env0:asString _: aValue.
-	^ ns @env1:__getitem__: aName @env0:asString
+	ns isNil
+		ifTrue: [v := aValue]
+		ifFalse: [
+			ns @env1:__setitem__: aName @env0:asString _: aValue.
+			v := ns @env1:__getitem__: aName @env0:asString].
+	"After the namespace accepted it: a refused write binds nothing.  The
+	body's binding order is what its locals() reports (#2324, #2352)."
+	self ___classBodyNoteBinding___: aName.
+	^ v
 
 ]
 
@@ -3746,6 +3757,32 @@ Object class >> ___grailOwnClassCellValue___ [
 		^ NameError @env1:___signal___:
 			('cannot access free variable ''__class__'' where it is not '
 				@env0:, 'associated with a value in enclosing scope')].
+	^ v
+
+]
+
+{ #category : 'Grail-Class Namespace' }
+Object class >> ___grailOwnClassCellValueForSuper___ [
+	"The class a zero-argument ``super()'' in a lambda written directly in this
+	class's body names (CallAst >> ___emitClassBodyLambdaSuperProxyWith___:lambda:,
+	#2342): the receiver's OWN ``__class__'' cell, as ___grailOwnClassCellValue___
+	reads it for a bare ``__class__'' there.
+
+	Only the EMPTY case differs, as ___grailClassCellValueForSuper___ differs
+	from ___grailClassCellValue___: CPython's super() reports ``super(): empty
+	__class__ cell'' as a RuntimeError -- a lambda called while its class body
+	still runs -- where the bare read raises NameError."
+
+	| holder cell v raised |
+	holder := self @env0:perform: #___dynInstVars___ env: 1.
+	cell := holder == nil
+		ifTrue: [nil]
+		ifFalse: [holder @env0:dynamicInstVarAt: #'___grailClassCell___'].
+	raised := cell == nil.
+	raised ifFalse: [
+		v := [cell @env1:cell_contents]
+			@env0:on: AbstractException do: [:ex | raised := true. ex @env0:return: nil]].
+	(raised @env0:or: [v == nil]) ifTrue: [^ Super @env1:___emptyClassCell___].
 	^ v
 
 ]
@@ -3947,6 +3984,21 @@ Object class >> ___grailPrepareNamespace___: aMetaclass bases: basesArray keywor
 	there is too late for the dispatch to see.  This is the right moment on
 	CPython's terms too: the metaclass is settled before the body runs, which is
 	precisely what __prepare__ is asked at."
+	"FIRST FORGET WHAT AN EARLIER BUILD OF THIS CLASS RECORDED (#2322).  The
+	receiver is the class this statement is building, and what it records as
+	its own metaclass is this statement's to decide: its keyword below, or the
+	metaclass it inherits from the bases it writes now.  A canonical class is
+	REUSED by a re-import (importlib ___canonicalSubclassOf:...), and its
+	records are session-keyed by the class, so the previous build's were still
+	there.  With no keyword, the inheriting walk below starts AT the receiver
+	(___grailMetaclass___) and stopped at its stale record: an enum subclass of
+	a class with a Python metaclass dispatched to the PREVIOUS import's
+	metaclass object, and type(E2) answered it.  A fresh class has no record,
+	so this costs a fresh class two absent-key removals."
+	#( #'GrailClassMetaclass' #'GrailClassMetaclassCallable' ) @env0:do: [:key |
+		| own |
+		own := SessionTemps @env0:current @env0:at: key otherwise: nil.
+		own == nil ifFalse: [own @env0:removeKey: self ifAbsent: [nil]]].
 	(aMetaclass @env0:notNil and: [aMetaclass isKindOf: Behavior]) ifTrue: [
 		self ___grailSetMetaclass___: aMetaclass].
 	"A ``metaclass='' that is no class -- a function, ``MyMeta[A, B]'', any
@@ -8095,6 +8147,66 @@ Object >> ___classBodyAttrOutrankedByMethod___: aSym [
 
 ]
 
+{ #category : 'Grail-Class Namespace' }
+Object >> ___classBodyBindingOrder___ [
+	"The names the receiver CLASS's body has bound so far, as Symbols in the
+	order it first bound them, or nil when no body of the receiver is running.
+
+	That order is CPython's: a class body runs into a dict, so its locals() --
+	and its vars() -- lists the names in insertion order, a name deleted and
+	bound again moving to the end.  Grail's class body is no dict, and an
+	ordinary class attribute is a compiled accessor pair, so nothing kept the
+	order or knew every name: a name bound inside a ``try'', ``for'' or
+	``except'', or written through an earlier locals(), has no statement of its
+	own, and locals() left it out (#2324, #2352).  The record is kept by the
+	binding operations every class-body binding already goes through
+	(___classBodyNoteBinding___:), and read by builtins >>
+	___classBodyLocals___:forClass:."
+
+	| record seq |
+	record := self ___classBodyBindingRecord___.
+	record == nil ifTrue: [^ nil].
+	seq := record @env0:at: 1.
+	^ (seq @env0:keys @env0:asArray) @env0:asSortedCollection: [:a :b |
+		(seq @env0:at: a) @env0:<= (seq @env0:at: b)]
+
+]
+
+{ #category : 'Grail-Class Namespace' }
+Object >> ___classBodyBindingRecord___ [
+	"The receiver class's binding record, or nil: an Array of the Symbol ->
+	sequence-number dictionary and the next number.  SessionTemps, keyed by
+	the class, because it is scaffolding for the length of one class statement
+	(___classBodyOpenBindingRecord___ to ___classBodyCloseBindingRecord___)
+	and must never be committed."
+
+	| table |
+	table := SessionTemps @env0:current
+		@env0:at: #'GrailClassBodyBindings' otherwise: nil.
+	table == nil ifTrue: [^ nil].
+	^ table @env0:at: self otherwise: nil
+
+]
+
+{ #category : 'Grail-Class Namespace' }
+Object >> ___classBodyCloseBindingRecord___ [
+	"The class body has run: drop its binding record.  Sent from
+	___grailInitSubclass___:, which every class statement sends once its body
+	and the metaclass hook are done -- the one send ClassDefAst emits for every
+	class, nested and method-local ones included, where
+	___grailEndClassBuild___ is sent for a module-level class only.  A body that
+	raises leaves its record behind until the session ends or the class is
+	built again; nothing reads a record outside its class's body."
+
+	| table |
+	table := SessionTemps @env0:current
+		@env0:at: #'GrailClassBodyBindings' otherwise: nil.
+	table == nil ifTrue: [^ self].
+	table @env0:removeKey: self otherwise: nil.
+	^ self
+
+]
+
 { #category : 'Grail-Class Attr Overlay' }
 Object >> ___classBodyDefinitionalDelete___: aName [
 	"``del x'' in a class body -- the inverse of
@@ -8150,6 +8262,9 @@ Object >> ___classBodyDefinitionalDelete___: aName [
 	found ifFalse: [
 		^ NameError ___signal___:
 			'name ''' @env0:, aName @env0:asString @env0:, ''' is not defined'].
+	"Out of the body's binding order too, so its locals() no longer lists the
+	name, and a later binding puts it at the end (___classBodyBindingOrder___)."
+	self ___classBodyNoteUnbinding___: aName.
 	^ self
 
 ]
@@ -8255,6 +8370,78 @@ Object >> ___classBodyDynamicRead___: aSym [
 	holder := self @env0:perform: #___dynInstVars___ env: 1.
 	holder == nil ifTrue: [^ nil].
 	^ holder @env0:dynamicInstVarAt: aSym
+
+]
+
+{ #category : 'Grail-Class Attr Overlay' }
+Object >> ___classBodyExceptTargetDelete___: aName [
+	"PEP 3110's implicit ``del NAME'' at the end of a CLASS-BODY ``except E as
+	NAME'' / ``except* E as NAME'' handler, on the receiver class (#2305).
+
+	CPython compiles that cleanup as ``NAME = None; del NAME'' -- STORE_NAME
+	then DELETE_NAME on the class namespace -- in the handler's finally, so it
+	runs however the handler ends.  Both halves are reproduced, in order:
+
+	* the STORE first is what keeps a handler that already did ``del NAME''
+	  (or rebound it) from raising NameError at its end: the delete always
+	  finds the None it just stored;
+	* and a metaclass's __prepare__ namespace sees exactly CPython's
+	  ``__setitem__(NAME, None)'' then ``__delitem__(NAME)'' -- both stores go
+	  through it, as every class-body binding does.
+
+	A name bound BEFORE the ``try'' goes too, as in CPython: the class ends up
+	without it."
+
+	self ___classBodyDefinitionalStore___: aName put: None.
+	^ self ___classBodyDefinitionalDelete___: aName
+
+]
+
+{ #category : 'Grail-Class Namespace' }
+Object >> ___classBodyNoteBinding___: aName [
+	"aName is bound in the receiver class's body now: record its place in the
+	body's binding order (___classBodyBindingOrder___), unless it already has
+	one -- rebinding a name keeps its place in a dict.  Nothing happens outside
+	the class's own body, where there is no record: a write through a locals()
+	mapping kept past the class statement is not a class-body binding."
+
+	| record seq sym |
+	record := self ___classBodyBindingRecord___.
+	record == nil ifTrue: [^ self].
+	seq := record @env0:at: 1.
+	sym := aName @env0:asString @env0:asSymbol.
+	(seq @env0:includesKey: sym) ifTrue: [^ self].
+	seq @env0:at: sym put: (record @env0:at: 2).
+	record @env0:at: 2 put: (record @env0:at: 2) @env0:+ 1.
+	^ self
+
+]
+
+{ #category : 'Grail-Class Namespace' }
+Object >> ___classBodyNoteUnbinding___: aName [
+	"aName was deleted in the receiver class's body: drop it from the binding
+	order, so a later binding puts it at the end, as a dict does."
+
+	| record |
+	record := self ___classBodyBindingRecord___.
+	record == nil ifTrue: [^ self].
+	(record @env0:at: 1) @env0:removeKey: aName @env0:asString @env0:asSymbol otherwise: nil.
+	^ self
+
+]
+
+{ #category : 'Grail-Class Namespace' }
+Object >> ___classBodyOpenBindingRecord___ [
+	"The receiver class's body is about to run: start its binding record
+	empty (___classBodyBindingOrder___).  Sent from ___grailBeginClassBuild___,
+	which every class statement sends before its body; a class built again
+	starts again."
+
+	(SessionTemps @env0:current
+		@env0:at: #'GrailClassBodyBindings'
+		ifAbsentPut: [IdentityKeyValueDictionary @env0:new])
+			@env0:at: self put: { IdentityKeyValueDictionary @env0:new. 1 }.
+	^ self
 
 ]
 
@@ -10051,6 +10238,8 @@ Object >> ___grailBeginClassBuild___ [
 		set := IdentitySet @env0:new.
 		st @env0:at: #'GrailClassBuilding' put: set].
 	set @env0:add: self.
+	"The body's binding order starts here (___classBodyBindingOrder___)."
+	self ___classBodyOpenBindingRecord___.
 	"A class that defines __getattribute__ takes over attribute lookup for its
 	instances, and this is where that is wired up.  Giving the class its own
 	___pyAttrLoad___: is what keeps the check off the hot path entirely: see
@@ -15363,6 +15552,11 @@ Object >> ___pyAttrLoad___: aSym [
 	attribute read (235 -> 430 ns).  The property case falls through to the
 	accessor-pair branch below, which runs the getter."
 	dynValue == nil ifFalse: [
+		"A module's top-level def whose statement has not run (#2166): its slot
+		holds a GrailUnboundDef, and the name is not there yet -- a read through
+		a circular import.  One send, on a hit only."
+		dynValue @env0:___isGrailUnboundDef___ ifTrue: [
+			^ self ___unboundDefAttrLoad___: aSym].
 		((self @env0:class ___grailOwnPropertyNames___) @env0:isEmpty
 			or: [(self ___grailPropertyOwns___: aSym) not]) ifTrue: [^ dynValue]].
 	"``__class_getitem__'' is read as the subscript would find it

@@ -512,7 +512,7 @@ importlib class >> ___buildModuleClassBody: moduleAst name: moduleName [
 	recompiles the SAME class in place -- preserving the module instance's
 	identity.  Shared by loadModuleFromPath: and reload:."
 
-	| moduleClass moduleClassName variables variableNames stream methodSource sl topLevelDefs functionNames lf savedFuture previousMethods |
+	| moduleClass moduleClassName variables variableNames stream methodSource sl topLevelDefs functionNames lf savedFuture previousMethods seam |
 	"The module's classes are about to be made anew: release the builders the
 	previous build cached for them (___irBuilderCache___)."
 	self ___irBuilderCacheForgetModule___: moduleName.
@@ -574,27 +574,22 @@ importlib class >> ___buildModuleClassBody: moduleAst name: moduleName [
 	sl := self ___grailCompileSymbolList___.
 	topLevelDefs := moduleAst body body select: [:stmt |
 		stmt isKindOf: FunctionDefAst].
-	"An @overload STUB followed by its implementation compiles NO method.
-	ClassDefAst already drops a class body's stubs (FunctionDefAst >>
-	isOverloadStub says why); a module's were compiled, and a stub's
-	fixed-arity selector survived the implementation, which compiles only the
-	varargs form when it has defaults or keyword-only parameters -- so
-	``f(1)'' ran the stub and answered None.  pydantic's computed_field is
-	exactly that shape: ``@computed_field def area'' answered None, and no
-	model had a computed field.  The stub's statement still runs (overload()
-	is applied, and the implementation clears the slot it leaves); only its
-	method is gone.  A stub with no implementation after it keeps its method,
-	so the name still exists."
-	[ | lastImpl kept |
-	lastImpl := IdentityDictionary new.
-	topLevelDefs doWithIndex: [:stmt :i |
-		stmt isOverloadStub ifFalse: [lastImpl at: stmt name asSymbol put: i]].
-	kept := OrderedCollection new.
-	topLevelDefs doWithIndex: [:stmt :i |
-		(stmt isOverloadStub
-			and: [(lastImpl at: stmt name asSymbol ifAbsent: [0]) > i])
-				ifFalse: [kept add: stmt]].
-	topLevelDefs := kept] value.
+	"Only the LAST top-level def of a name is a method (#2166): an earlier one
+	is built as a closure its statement stores in the slot, as a def in a
+	module-level ``if'' is (FunctionDefAst >> isModuleLevelDef), so code
+	between the two sees it.  Compiling it as a method too left the method
+	dict holding whichever of its selectors the last def did not replace.
+
+	That covers an @overload STUB followed by its implementation, which used
+	to need a rule of its own: the stub's fixed-arity selector survived an
+	implementation compiled only as the varargs form, so ``f(1)'' ran the stub
+	(pydantic's computed_field answered None).  The stub's statement still
+	runs, and overload() now receives the stub itself.  A stub with no
+	implementation after it is the last def of its name and keeps its method."
+	[ | last |
+	last := Dictionary new.
+	topLevelDefs do: [:stmt | last at: stmt name asString put: stmt].
+	topLevelDefs := topLevelDefs select: [:stmt | (last at: stmt name asString) == stmt]] value.
 	functionNames := IdentitySet new.
 	topLevelDefs do: [:stmt | functionNames add: stmt name asSymbol].
 
@@ -928,61 +923,130 @@ importlib class >> ___buildModuleClassBody: moduleAst name: moduleName [
 					last values select: [:stmt | stmt ___docString___ notNil]]
 				value: Dictionary new).
 
-		"Generate the module body as Smalltalk source for the initialize method.
-		Top-level defs emit BoundMethod assignments; calls emit self-sends."
-		stream := PrettyWriteStream on: Unicode7 new.
-		stream markStartOfMethod.
-		moduleAst printSmalltalkOn: stream.
+		"THE STATEMENT SEAM (P4.1), on the IR arm: ``initialize'' is built through
+		IR as a list of sends, one per statement helper (ModuleBodySeam).  The body
+		is emitted ONCE either way.  A seam that fails after the emit -- a helper
+		that will not compile, the dispatcher's build -- removes its helpers and
+		compiles the one text ``initialize'' cut from that same emit, as a counted
+		IR fallback (a raise in strict mode).  The text arm keeps the one text
+		method, unchanged: it is the oracle the seam's frames are held to."
+		seam := nil.
+		methodSource := nil.
+		(irEnabled and: [moduleAst useTempsForBlock ~~ true]) ifTrue: [
+			seam := ModuleBodySeam module: moduleAst class: moduleClass.
+			seam traceIR: traceDir notNil.
+			seam emit.
+			[seam installHelpers; installDispatcher]
+				on: Error do: [:ex |
+					(ex isKindOf: AlmostOutOfStackError) ifTrue: [ex pass].
+					seam removeHelpers.
+					methodSource := seam monolithicSource.
+					seam := nil.
+					self ___irNoteModuleSeamFallback___: moduleName error: ex.
+					ex return: nil]].
+		(seam isNil and: [methodSource isNil]) ifTrue: [
+			"Generate the module body as Smalltalk source for the initialize method.
+			Top-level defs emit BoundMethod assignments; calls emit self-sends."
+			stream := PrettyWriteStream on: Unicode7 new.
+			stream markStartOfMethod.
+			moduleAst printSmalltalkOn: stream.
+			"The map is CONCATENATED here rather than written onto the stream, and
+			the selector line stays outside it too.  A module body's stream holds
+			~900 KB by this point, and one more write can push its backing
+			collection over a growth boundary: measured on a zipfile.py import,
+			appending the map to the stream cost 4.00 MB of peak temp object space
+			against 2.02 MB for concatenating it -- the doubled buffer and the old
+			one are both live while the copy runs.  Small methods are written
+			in place (writeMapAsComment); only this one is big enough to care.
 
-		"Compile the body as an env-1 `initialize` method on the new class.
-		Resume CompileWarning the same way the per-def compilation above
-		does — module-level docstrings and other expression statements
-		that the Smalltalk compiler flags as `statement with no effect`
-		are valid Python (Python evaluates the expression and discards
-		the result)."
-		"The map is CONCATENATED here rather than written onto the stream, and
-		the selector line stays outside it too.  A module body's stream holds
-		~900 KB by this point, and one more write can push its backing
-		collection over a growth boundary: measured on a zipfile.py import,
-		appending the map to the stream cost 4.00 MB of peak temp object space
-		against 2.02 MB for concatenating it -- the doubled buffer and the old
-		one are both live while the copy runs.  Small methods are written
-		in place (writeMapAsComment); only this one is big enough to care.
-
-		``initialize'' and its newline PREFIX the recorded text, so every offset
-		in the body's map moves right by that much."
-		methodSource := 'initialize' , lf , stream contents
-			, (stream mapCommentShiftedBy: 'initialize' size + lf size).
+			``initialize'' and its newline PREFIX the recorded text, so every offset
+			in the body's map moves right by that much."
+			methodSource := 'initialize' , lf , stream contents
+				, (stream mapCommentShiftedBy: 'initialize' size + lf size)].
 		self ___irCensusOn___ ifTrue: [
 			self ___irCensusStatements: moduleAst body body prefix: 'ms:' def: '<module>'.
-			self ___irCensusText: methodSource kind: 'moduleBody'].
-		traceDir ifNotNil: [
-			debugStream
-				nextPutAll: 'category: ''Grail-Module Body'''; lf;
-				nextPutAll: 'method: '; nextPutAll: debugClassName; lf.
-			self ___writeMethodSource: methodSource on: debugStream.
-			debugStream nextPutAll: '%'; lf.
-			"Write as UTF-8 bytes so editors that don't auto-detect
-			UTF-16 (most of them) render the file correctly."
-			(self ___openServerFile___: tpzPath mode: 'wb')
-				nextPutAll: debugStream contents encodeAsUTF8;
-				close.
-		].
-		[moduleClass compileMethod: methodSource
-			dictionaries: sl
-			category: 'Grail-Module Body'
-			environmentId: 1.
-		] on: CompileWarning do: [:ex | ex resume].
+			self ___irCensusModuleClasses___: moduleAst.
+			seam notNil ifTrue: [
+				self ___irCensusNote___: #'mh:helper' module: self ___irCensusModuleName___
+					def: '<module>' count: seam helpers size.
+				self ___irCensusNote___: #'mh:split' module: self ___irCensusModuleName___
+					def: '<module>' count: seam splits.
+				self ___irCensusNote___: #'mh:overBudget' module: self ___irCensusModuleName___
+					def: '<module>' count: seam overBudget.
+				self ___irCensusModuleStatements___: seam]].
+		seam notNil ifTrue: [
+			"The seam compiled (and censused) its helpers.  The trace dump gets each
+			helper, then the IR dispatcher's attached source, and the .ir file each
+			helper's compiled IR in turn."
+			traceDir ifNotNil: [
+				seam helpers do: [:h |
+					(h at: 6) == #ir ifTrue: [
+						debugStream
+							nextPutAll: '! '; nextPutAll: (h at: 1);
+							nextPutAll: ' is built through IR (ModuleBodySeam); its attached source:'; lf].
+					debugStream
+						nextPutAll: 'category: ''Grail-Module Body'''; lf;
+						nextPutAll: 'method: '; nextPutAll: debugClassName; lf.
+					self ___writeMethodSource: ((h at: 6) == #ir
+							ifTrue: [(h at: 3) sourceString]
+							ifFalse: [h at: 2])
+						on: debugStream.
+					debugStream nextPutAll: '%'; lf; lf].
+				debugStream
+					nextPutAll: '! initialize is built through IR (ModuleBodySeam); its attached source:'; lf;
+					nextPutAll: 'category: ''Grail-Module Body'''; lf;
+					nextPutAll: 'method: '; nextPutAll: debugClassName; lf.
+				self ___writeMethodSource: seam dispatcherSource on: debugStream.
+				debugStream nextPutAll: '%'; lf.
+				(self ___openServerFile___: tpzPath mode: 'wb')
+					nextPutAll: debugStream contents encodeAsUTF8;
+					close.
+				"ONE write of one string, as the single-method path does: a
+				snapshot holding a wide character is a Unicode16 String, and
+				writing the pieces one by one mixed byte widths in one file."
+				[:irs |
+					seam irSnapshots do: [:assoc |
+						irs nextPutAll: '! '; nextPutAll: assoc key; nextPutAll: lf;
+							nextPutAll: assoc value; nextPutAll: lf].
+					(self ___openServerFile___: irPath mode: 'w')
+						nextPutAll: irs contents;
+						close] value: (PrettyWriteStream on: Unicode7 new)]].
+		methodSource notNil ifTrue: [
+			"Compile the body as an env-1 `initialize` method on the new class.
+			Resume CompileWarning the same way the per-def compilation above
+			does — module-level docstrings and other expression statements
+			that the Smalltalk compiler flags as `statement with no effect`
+			are valid Python (Python evaluates the expression and discards
+			the result)."
+			self ___irCensusOn___ ifTrue: [
+				self ___irCensusText: methodSource kind: 'moduleBody'].
+			traceDir ifNotNil: [
+				debugStream
+					nextPutAll: 'category: ''Grail-Module Body'''; lf;
+					nextPutAll: 'method: '; nextPutAll: debugClassName; lf.
+				self ___writeMethodSource: methodSource on: debugStream.
+				debugStream nextPutAll: '%'; lf.
+				"Write as UTF-8 bytes so editors that don't auto-detect
+				UTF-16 (most of them) render the file correctly."
+				(self ___openServerFile___: tpzPath mode: 'wb')
+					nextPutAll: debugStream contents encodeAsUTF8;
+					close.
+			].
+			[moduleClass compileMethod: methodSource
+				dictionaries: sl
+				category: 'Grail-Module Body'
+				environmentId: 1.
+			] on: CompileWarning do: [:ex | ex resume].
 
-		"Debug aid: capture the IR tree for the body's initialize method
-		(the last thing compiled here, before the accessor sweep below).
-		Snapshot now so subsequent compileMethod: calls don't overwrite
-		__sessionStateAt: 19.  One IR file per module under <traceDir>/."
-		traceDir ifNotNil: [
-			(self ___openServerFile___: irPath mode: 'w')
-				nextPutAll: (System __sessionStateAt: 19) printString;
-				close.
-		].
+			"Debug aid: capture the IR tree for the body's initialize method
+			(the last thing compiled here, before the accessor sweep below).
+			Snapshot now so subsequent compileMethod: calls don't overwrite
+			__sessionStateAt: 19.  One IR file per module under <traceDir>/."
+			traceDir ifNotNil: [
+				(self ___openServerFile___: irPath mode: 'w')
+					nextPutAll: (System __sessionStateAt: 19) printString;
+					close.
+			]].
 		"GRAIL_ATTR_ACCESSORS (stage 3), AFTER the IR-trace snapshot above (these compiles would
 		overwrite session-state slot 19 -- ImportlibTestCase>>testRunPathWritesDebugFiles):
 		a READ accessor on the module class for
@@ -5741,8 +5805,11 @@ importlib class >> ___irCensus___ [
 	  ms:<Kind>  a module-body statement (all text: the body is one
 	             ``initialize'')
 	  cs:<Kind>  a class-body statement (all text)
-	  th:helper  a method-local class built as a compiled-text helper
-	             (cut 76) though its enclosing def is IR
+	  th:irHelper / th:irNestedHelper  a method-local class (or a class
+	             nested in one) whose helper is built through IR; the
+	             compiled-text helper (th:helper, th:text:<reason>) went
+	             with plan P3.7c, and a class the IR helper cannot build
+	             refuses its def (classDef:irHelper:<reason>)
 	  in:IR+literal / in:<category>  a class-build install statement: an IR
 	             build carrying its text twin as a literal, or a text compile
 	  lit:IR / lit:text  the characters of those literals
@@ -5841,6 +5908,116 @@ importlib class >> ___irCensusKindOf___: aNode [
 ]
 
 { #category : 'Grail-Class Compilation' }
+importlib class >> ___irCensusModuleClass___: aClassDef place: aKind note: aBlock [
+	"The ``mc:'' rows of one module-level class statement
+	(___irCensusModuleClasses___:)."
+
+	| stmts readsCell scan |
+	aBlock value: 'class' value: aClassDef.
+	aBlock value: 'place:' , aKind value: aClassDef.
+	(aClassDef decorator_list ifNil: [#()]) isEmpty ifFalse: [aBlock value: 'decorated' value: aClassDef].
+	(aClassDef keywords ifNil: [#()]) do: [:kw |
+		aBlock
+			value: ((kw name notNil and: [kw name asString = 'metaclass']) ifTrue: ['metaclass'] ifFalse: ['keywords'])
+			value: aClassDef].
+	(aClassDef bases ifNil: [#()]) size = 0 ifTrue: [aBlock value: 'bases:none' value: aClassDef].
+	(aClassDef bases ifNil: [#()]) size > 1 ifTrue: [aBlock value: 'bases:multiple' value: aClassDef].
+	stmts := aClassDef body isNil ifTrue: [#()] ifFalse: [aClassDef body body ifNil: [#()]].
+	(stmts anySatisfy: [:s | (s isKindOf: AssignAst)
+		and: [(s targets ifNil: [#()]) anySatisfy: [:t |
+			(t isKindOf: NameAst) and: [t id asString = '__slots__']]]])
+			ifTrue: [aBlock value: 'body:slots' value: aClassDef].
+	(stmts anySatisfy: [:s | s isKindOf: AnnAssignAst])
+		ifTrue: [aBlock value: 'body:annotation' value: aClassDef].
+	(stmts anySatisfy: [:s | (s isKindOf: FunctionDefAst)
+		and: [(s decorator_list ifNil: [#()]) notEmpty]])
+			ifTrue: [aBlock value: 'body:methodDecorator' value: aClassDef].
+	(stmts anySatisfy: [:s | s isKindOf: ClassDefAst])
+		ifTrue: [aBlock value: 'body:nestedClass' value: aClassDef].
+	(stmts anySatisfy: [:s | { IfAst. ForAst. AsyncForAst. WhileAst. TryAst. WithAst. AsyncWithAst. MatchAst }
+		anySatisfy: [:k | s isKindOf: k]])
+			ifTrue: [aBlock value: 'body:controlFlow' value: aClassDef].
+	([aClassDef ___classBodyWalrusNames___ notEmpty] on: Error do: [:ex | ex return: false])
+		ifTrue: [aBlock value: 'body:walrus' value: aClassDef].
+	#('__init_subclass__' '__new__') do: [:dn |
+		(stmts anySatisfy: [:s | (s isKindOf: FunctionDefAst) and: [s name asString = dn]])
+			ifTrue: [aBlock value: 'def:' , dn value: aClassDef]].
+	"A zero-argument super() or a bare __class__ anywhere in the class's own
+	defs (and lambdas), not in a nested class, which has its own cell."
+	readsCell := false.
+	scan := nil.
+	scan := [:value |
+		readsCell ifFalse: [
+			(value isKindOf: SequenceableCollection)
+				ifTrue: [value isString ifFalse: [value do: [:each | scan value: each]]]
+				ifFalse: [
+					((value isKindOf: AbstractNode) and: [(value isKindOf: ClassDefAst) not]) ifTrue: [
+						((value isKindOf: NameAst) and: [value id asString = '__class__'])
+							ifTrue: [readsCell := true].
+						((value isKindOf: CallAst)
+							and: [(value function isKindOf: NameAst)
+							and: [value function id asString = 'super'
+							and: [(value arguments ifNil: [#()]) isEmpty]]])
+								ifTrue: [readsCell := true].
+						value class allInstVarNames doWithIndex: [:nm :i |
+							nm == #parent ifFalse: [scan value: (value instVarAt: i)]]]]]].
+	stmts do: [:s |
+		(s isKindOf: FunctionDefAst) ifTrue: [scan value: s body]].
+	readsCell ifTrue: [aBlock value: 'classCell' value: aClassDef].
+	^ self
+
+]
+
+{ #category : 'Grail-Class Compilation' }
+importlib class >> ___irCensusModuleClasses___: aModuleAst [
+	"One set of ``mc:'' rows per MODULE-LEVEL class statement of aModuleAst:
+	a class that is a statement of the module body, or one nested in a
+	module-level if, loop, try, with or match -- not one in a def, a lambda or
+	another class.  These are the statements plan step P4.4 moves from text
+	helpers to the class-build emitter's IR helper, and their shapes are what
+	it has to get right, so the board shows its denominator before the move.
+
+	  * ``mc:class'': every such statement;
+	  * ``mc:place:<Kind>'': the module statement it is in (``ClassDef'' for
+	    one at the top);
+	  * header: ``mc:decorated'', ``mc:metaclass'' (a ``metaclass='' keyword),
+	    ``mc:keywords'' (any other class keyword), ``mc:bases:none'',
+	    ``mc:bases:multiple'';
+	  * body: ``mc:body:slots'', ``mc:body:annotation'', ``mc:body:methodDecorator'',
+	    ``mc:body:nestedClass'', ``mc:body:controlFlow'', ``mc:body:walrus''
+	    (plan row H, classDef:walrus), ``mc:def:__init_subclass__'',
+	    ``mc:def:__new__'';
+	  * ``mc:classCell'': a method reads the defining class through a
+	    zero-argument ``super()'' or ``__class__'' -- which a module-level
+	    class reads by NAME today (#2388).
+
+	A PEP 695 ``class C[T]'' is not among them: the parser makes it a class
+	inside a scope function, and its module statements are ``msr:typeParams''."
+
+	| m note walk |
+	m := self ___irCensusModuleName___.
+	note := [:row :cls |
+		self ___irCensusNote___: ('mc:' , row) asSymbol module: m def: cls name asString count: 1].
+	walk := nil.
+	walk := [:value :place |
+		(value isKindOf: SequenceableCollection)
+			ifTrue: [value isString ifFalse: [value do: [:each | walk value: each value: place]]]
+			ifFalse: [
+				(value isKindOf: ClassDefAst)
+					ifTrue: [self ___irCensusModuleClass___: value place: place note: note]
+					ifFalse: [
+						((value isKindOf: AbstractNode)
+							and: [((value isKindOf: FunctionDefAst) or: [value isKindOf: LambdaAst]) not])
+								ifTrue: [
+									value class allInstVarNames doWithIndex: [:nm :i |
+										nm == #parent ifFalse: [walk value: (value instVarAt: i) value: place]]]]]].
+	(aModuleAst body body ifNil: [#()]) do: [:stmt |
+		walk value: stmt value: (self ___irCensusKindOf___: stmt)].
+	^ self
+
+]
+
+{ #category : 'Grail-Class Compilation' }
 importlib class >> ___irCensusModuleName___ [
 	"The module a census row belongs to: the one being compiled, else the one
 	whose body is running -- a class build, a runtime compile or a doit happens
@@ -5849,6 +6026,44 @@ importlib class >> ___irCensusModuleName___ [
 
 	^ CallAst moduleNameBeingCompiled
 		ifNil: [self ___initializingModuleName___ ifNil: ['?']]
+
+]
+
+{ #category : 'Grail-Class Compilation' }
+importlib class >> ___irCensusModuleStatements___: aSeam [
+	"The statement seam's IR rows for one module body (P4.2).  ``ms:<kind>''
+	counts every statement (___irCensusStatements:prefix:def:); beside it
+	``msi:<kind>'' counts those BUILT THROUGH IR, so ms - msi is what is still
+	text, and ``msr:<reason>'' says why a statement of a kind P4.2 builds is not
+	(ModuleBodySeam class >> irRefusalOf:).  ``mh:irHelper'' counts the IR
+	helpers among ``mh:helper'', ``mh:irSourceChars'' the characters of Python
+	source they carry (P4.3a: a def statement's helper attaches the def's body
+	too), and ``mh:irFallback'' the IR groups that failed to build and compiled
+	as text."
+
+	| m stmts ir |
+	m := self ___irCensusModuleName___.
+	ir := IdentitySet new.
+	aSeam helpers do: [:h |
+		(h at: 6) == #ir ifTrue: [
+			self ___irCensusNote___: #'mh:irHelper' module: m def: '<module>' count: 1.
+			self ___irCensusNote___: #'mh:irSourceChars' module: m def: '<module>'
+				count: (h at: 3) sourceString size.
+			(h at: 4) to: (h at: 5) do: [:k | ir add: k]]].
+	aSeam irFallbacks > 0 ifTrue: [
+		self ___irCensusNote___: #'mh:irFallback' module: m def: '<module>' count: aSeam irFallbacks].
+	stmts := aSeam moduleStatements.
+	stmts doWithIndex: [:stmt :k |
+		| r |
+		(ir includes: k)
+			ifTrue: [
+				self ___irCensusNote___: ('msi:' , (self ___irCensusKindOf___: stmt)) asSymbol
+					module: m def: '<module>' count: 1]
+			ifFalse: [
+				r := aSeam refusals isNil ifTrue: [nil] ifFalse: [aSeam refusals at: k].
+				(r notNil and: [r ~~ #text]) ifTrue: [
+					self ___irCensusNote___: ('msr:' , r asString) asSymbol
+						module: m def: '<module>' count: 1]]]
 
 ]
 
@@ -5975,7 +6190,7 @@ importlib class >> ___irClassDefIdsFor___: aClassDefAst [
 { #category : 'Grail-Class Compilation' }
 importlib class >> ___irClassEmitIsForTransport___ [
 	"True while a method-local class statement's emit is being generated as the
-	compiled-text helper of cut 76 rather than as the module's own output.  It
+	helper of cut 76 rather than as the module's own output.  It
 	turns the class-method seam off (___irClassSeamEnabled___).  The CENSUS has
 	a flag of its own (___grailIRCensusSuppressed___), set only in METHOD mode:
 	see ClassDefAst>>___irEmitClassBodyAsTextDo___: for why that emit is a
@@ -5986,46 +6201,11 @@ importlib class >> ___irClassEmitIsForTransport___ [
 
 ]
 
-{ #category : 'Grail-IR Codegen' }
-importlib class >> ___irClassHelperIREnabled___ [
-	"Whether a method-local class's helper may be BUILT THROUGH IR (P3.2,
-	ClassDefAst >> ___irClassHelperTextReason___:) rather than compiled from its
-	text.  Asked only on the IR arm: the text arm has no helper at all.
-
-	On by default, read once per session from GRAIL_IR_CLASS_HELPER with the
-	same rule as GRAIL_IR_CODEGEN (___irCodegenFlagFor___: ``0'', ``false'',
-	``no'' and ``off'' turn it off).  Off, every helper is the compiled text it
-	was before P3.2 -- the A/B control the two backends are compared with.
-	___irClassHelperIRForce___: seeds it for a test; ___irCodegenEnabledInvalidate___
-	resets it."
-
-	| temps on |
-	temps := SessionTemps current.
-	(temps includesKey: #'___grailIRClassHelperChecked___')
-		ifTrue: [^ temps at: #'___grailIRClassHelperEnabled___' ifAbsent: [true]].
-	on := self ___irCodegenFlagFor___: (System gemEnvironmentVariable: 'GRAIL_IR_CLASS_HELPER').
-	temps at: #'___grailIRClassHelperEnabled___' put: on.
-	temps at: #'___grailIRClassHelperChecked___' put: true.
-	^ on
-
-]
-
-{ #category : 'Grail-IR Codegen' }
-importlib class >> ___irClassHelperIRForce___: aBoolean [
-	"Seed ___irClassHelperIREnabled___ for a test, bypassing the env var."
-
-	| temps |
-	temps := SessionTemps current.
-	temps at: #'___grailIRClassHelperEnabled___' put: aBoolean.
-	temps at: #'___grailIRClassHelperChecked___' put: true
-
-]
-
 { #category : 'Grail-Class Compilation' }
 importlib class >> ___irClassSeamEnabled___ [
 	"Whether ClassDefAst's class-method seam (cut 36) may register a class-body
 	def for a deferred IR build.  The flag itself, EXCEPT while a method-local
-	class statement is being emitted as a compiled-text helper (cut 76,
+	class statement is being emitted for its helper (cut 76,
 	ClassDefAst>>___irEmitClassBodyAsTextDo___:).  There the body's defs must
 	come out as the plain ___compileMethod: statements the flag-off path emits:
 	registering them would register a class-body method's defs twice (its text
@@ -6089,8 +6269,8 @@ importlib class >> ___irCodegenEnabledInvalidate___ [
 	temps := SessionTemps current.
 	temps removeKey: #'___grailIRCodegenEnabled___' ifAbsent: [].
 	temps removeKey: #'___grailIRCodegenChecked___' ifAbsent: [].
-	temps removeKey: #'___grailIRClassHelperEnabled___' ifAbsent: [].
-	temps removeKey: #'___grailIRClassHelperChecked___' ifAbsent: [].
+	temps removeKey: #'___grailIRModuleStatementsEnabled___' ifAbsent: [].
+	temps removeKey: #'___grailIRModuleStatementsChecked___' ifAbsent: [].
 
 ]
 
@@ -6641,6 +6821,40 @@ importlib class >> ___irModuleNameOf___: aMethod [
 
 ]
 
+{ #category : 'Grail-IR Codegen' }
+importlib class >> ___irModuleStatementsEnabled___ [
+	"Whether the statement seam builds the simple module statements through IR
+	(P4.2, ModuleBodySeam class >> irRefusalOf:) rather than keeping every
+	statement in text helpers, as P4.1 did.  Asked only on the IR arm: the text
+	arm has no seam at all.
+
+	On by default, read once per session from GRAIL_IR_MODULE_STATEMENTS with
+	the rule GRAIL_IR_CODEGEN uses (___irCodegenFlagFor___:).  Off is the A/B
+	control.  ___irModuleStatementsForce___: seeds it for a test;
+	___irCodegenEnabledInvalidate___ resets it."
+
+	| temps on |
+	temps := SessionTemps current.
+	(temps includesKey: #'___grailIRModuleStatementsChecked___')
+		ifTrue: [^ temps at: #'___grailIRModuleStatementsEnabled___' ifAbsent: [true]].
+	on := self ___irCodegenFlagFor___: (System gemEnvironmentVariable: 'GRAIL_IR_MODULE_STATEMENTS').
+	temps at: #'___grailIRModuleStatementsEnabled___' put: on.
+	temps at: #'___grailIRModuleStatementsChecked___' put: true.
+	^ on
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+importlib class >> ___irModuleStatementsForce___: aBoolean [
+	"Seed ___irModuleStatementsEnabled___ for a test, bypassing the env var."
+
+	| temps |
+	temps := SessionTemps current.
+	temps at: #'___grailIRModuleStatementsEnabled___' put: aBoolean.
+	temps at: #'___grailIRModuleStatementsChecked___' put: true
+
+]
+
 { #category : 'Grail-IR Regeneration' }
 importlib class >> ___irNoBuilderCauseOf___: aMethod for: aClass [
 	"Why no copy of aMethod could be generated for aClass, as a phrase for
@@ -6669,9 +6883,7 @@ importlib class >> ___irNoBuilderCauseOf___: aMethod for: aClass [
 	path := path asString.
 	(GsFile existsOnServer: path) == true ifFalse: [
 		^ 'its source file ' , path , ' is gone'].
-	((self ___isTrackedModule___: modName)
-		and: [(self ___sourceHashNowOf___: modName)
-			~= (self ___canonicalModuleHashes___ at: modName otherwise: nil)]) ifTrue: [
+	(self ___sourceIsAsBuiltOf___: modName) ifFalse: [
 		^ 'its source file ' , path , ' has changed since the class was built'].
 	^ 'it could not be rebuilt from ' , path
 		, ' (the def there no longer matches it, or did not generate for '''
@@ -6725,6 +6937,58 @@ importlib class >> ___irNoteFallback___: aFunctionDef error: anException file: a
 		self ___irStrictFail___: 'passed the IR eligibility check, but its IR build failed: '
 				, (self ___irErrorText___: anException)
 			def: aFunctionDef file: aPathOrNil]
+
+]
+
+{ #category : 'Grail-IR Strict Mode' }
+importlib class >> ___irNoteModuleSeamFallback___: aModuleName error: anException [
+	"The module body's statement seam (ModuleBodySeam, P4.1) failed after its
+	emit, so the body compiles as the one text ``initialize'' instead.  Counted
+	and logged as an IR fallback, like a def's (___irNoteFallback___:error:file:),
+	and raised in strict mode: a seam that does not build is a Grail bug, and
+	the text body only hides it."
+
+	| temps log |
+	temps := SessionTemps current.
+	temps at: #'___grailIRFallbackCount___'
+		put: (temps at: #'___grailIRFallbackCount___' otherwise: 0) + 1.
+	self ___irSessionCount___: #'___grailIRFallbackTotal___'.
+	temps at: #'___grailIRLastError___'
+		put: ('<module> ' , aModuleName asString , ': ' , (self ___irErrorText___: anException)).
+	log := temps at: #'___grailIRFallbackLog___' otherwise: nil.
+	log isNil ifTrue: [log := OrderedCollection new. temps at: #'___grailIRFallbackLog___' put: log].
+	log size < 500 ifTrue: [log add: (temps at: #'___grailIRLastError___')].
+	self ___irCensusOn___ ifTrue: [
+		self ___irCensusNote___: #'mh:fallback' module: self ___irCensusModuleName___
+			def: '<module>' count: 1].
+	self ___irStrict___ ifTrue: [
+		^ SystemError @env1:___signal___:
+			'Grail IR strict mode (GRAIL_IR_STRICT): the module body of '
+				, aModuleName asString , ' (' , (CallAst sourcePath ifNil: ['<unknown file>']) asString
+				, ') could not be built as statement helpers: '
+				, (self ___irErrorText___: anException)
+				, '. This is a Grail bug; without strict mode the body compiles as one text method instead.']
+
+]
+
+{ #category : 'Grail-IR Strict Mode' }
+importlib class >> ___irNoteModuleStatementsFallback___: aModuleName error: anException [
+	"A group of module statements the statement seam admitted for IR (P4.2)
+	raised while it was built, so it compiles as a text helper instead.
+	Counted and logged as an IR fallback, like a def's.  Never reached in
+	strict mode: there the seam lets the error through to its own handler,
+	which raises (___irNoteModuleSeamFallback___:error:)."
+
+	| temps log |
+	temps := SessionTemps current.
+	temps at: #'___grailIRFallbackCount___'
+		put: (temps at: #'___grailIRFallbackCount___' otherwise: 0) + 1.
+	self ___irSessionCount___: #'___grailIRFallbackTotal___'.
+	temps at: #'___grailIRLastError___'
+		put: ('<module statements> ' , aModuleName asString , ': ' , (self ___irErrorText___: anException)).
+	log := temps at: #'___grailIRFallbackLog___' otherwise: nil.
+	log isNil ifTrue: [log := OrderedCollection new. temps at: #'___grailIRFallbackLog___' put: log].
+	log size < 500 ifTrue: [log add: (temps at: #'___grailIRLastError___')]
 
 ]
 
@@ -6825,9 +7089,7 @@ importlib class >> ___irRebuildBuilderFor___: aMethod [
 		path isNil ifTrue: [^ nil].
 		path := path asString.
 		(GsFile existsOnServer: path) == true ifFalse: [^ nil].
-		(self ___isTrackedModule___: modName) ifTrue: [
-			(self ___sourceHashNowOf___: modName) = (self ___canonicalModuleHashes___ at: modName otherwise: nil)
-				ifFalse: [^ nil]].
+		(self ___sourceIsAsBuiltOf___: modName) ifFalse: [^ nil].
 		"A rebuild of this def from this file that was refused once in this
 		session is refused again without parsing the module (P2.3b): see
 		___irRebuildRefusals___."
@@ -8740,9 +9002,13 @@ importlib class >> ___moduleEntryIsLive___: aModule [
 importlib class >> ___moduleGeneratedMethodsOf___: aModuleClass [
 	"Every method a module build generates from the source, as it stands now
 	-- a pair of selector -> GsNMethod maps, the instance side's
-	``Grail-Methods'' (the defs, each in one or more call shapes) and the
-	class side's ``Grail-Python Metadata'' (the docstring and PEP 695 tables,
-	emitted only when the source has them).  Empty for a class just created.
+	``Grail-Methods'' (the defs, each in one or more call shapes) plus the
+	module body's statement helpers (``___irModStmt_<offset>___'', P4.1) and
+	its class statements' helpers (``___irClassDef_<offset>_<C>___'', in
+	``Grail-IR Class Helpers'': a module-level class's since P4.4b, and a
+	method-local class's in a top-level def), and the class side's ``Grail-Python
+	Metadata'' (the docstring and PEP 695 tables, emitted only when the source
+	has them).  Empty for a class just created.
 
 	Read from the PERSISTENT method dictionaries, so a session method installed
 	over a selector cannot stand in for the compiled one."
@@ -8755,8 +9021,11 @@ importlib class >> ___moduleGeneratedMethodsOf___: aModuleClass [
 			pmd := b persistentMethodDictForEnv: 1.
 			pmd ifNotNil: [
 				pmd keysAndValuesDo: [:sel :meth |
-					(b categoryOfSelector: sel environmentId: 1) asString = pair value
-						ifTrue: [(out at: i) at: sel put: meth]]]].
+					((b categoryOfSelector: sel environmentId: 1) asString = pair value
+						or: [i = 1 and: [(ModuleBodySeam isHelperSelector: sel)
+							or: [(b categoryOfSelector: sel environmentId: 1) asString
+								= 'Grail-IR Class Helpers']]])
+							ifTrue: [(out at: i) at: sel put: meth]]]].
 	^ out
 
 ]
@@ -10082,12 +10351,22 @@ importlib class >> ___refuseUnacceptableBases___: bases [
 	test_unsubclassable_types, test_errors).
 
 	A class statement hands over a sole base as written, so a Behavior is
-	asked as one base."
+	asked as one base.
+
+	A wheel's type is asked in C, for Py_TPFLAGS_BASETYPE, and named by its
+	tp_name, as CPython's message does: ``type 'rpds.List' is not an
+	acceptable base type'' (#2315).  A PyO3 #[pyclass] lacks the flag unless
+	declared with `subclass`."
 
 	((bases isKindOf: Behavior) ifTrue: [{ bases }] ifFalse: [bases]) do: [:base |
 		(self ___isFinalType___: base) ifTrue: [
 			^ TypeError @env1:___signal___: (self ___notAnAcceptableBaseMessageFor:
-				(base @env1:___pyAttrLoad___: #'__name__'))]]
+				(base @env1:___pyAttrLoad___: #'__name__'))].
+		((base isKindOf: ShimForeignObject)
+			and: [(CPythonShim current foreignIsBaseType: base cPtr) == false])
+				ifTrue: [
+					^ TypeError @env1:___signal___:
+						(self ___notAnAcceptableBaseMessageFor: base typeName)]]
 
 ]
 
@@ -10439,7 +10718,11 @@ importlib class >> ___removeStaleModuleMethods___: previousMethods from: aModule
 
 	The class side's metadata is regenerated whole, so anything there the
 	build did not recompile -- a docstring or a type-parameter table the source
-	no longer has -- is gone."
+	no longer has -- is gone.  So is a module body's statement helper
+	(``___irModStmt_<offset>___'', ModuleBodySeam), and a class statement's
+	helper (``___irClassDef_<offset>_<C>___'', P4.4b): each selector names the
+	statement's offset, so an edit above it renames it, and a rebuild on the
+	text arm compiles none -- either way the old helper belongs to no build."
 
 	| bound sides |
 	bound := IdentitySet new.
@@ -10455,9 +10738,11 @@ importlib class >> ___removeStaleModuleMethods___: previousMethods from: aModule
 		pmd := b persistentMethodDictForEnv: 1.
 		(previousMethods at: i) keysAndValuesDo: [:sel :meth |
 			((pmd ~~ nil and: [(pmd at: sel otherwise: nil) == meth])
-				and: [i = 2 or: [ | pyName |
+				and: [i = 2 or: [(ModuleBodySeam isHelperSelector: sel)
+					or: [(BaseException ___classBodyHelperClassNameFor___: sel) notNil
+					or: [ | pyName |
 					pyName := self pythonNameOfSelector: sel.
-					pyName notNil and: [bound includes: pyName asSymbol]]])
+					pyName notNil and: [bound includes: pyName asSymbol]]]]])
 						ifTrue: [b @env1:___removeSelector: sel environmentId: 1]]].
 	^ aModuleClass
 
@@ -11317,6 +11602,26 @@ importlib class >> ___sourceRegistryOfApp___: appNameOrNil [
 		ifFalse: [ self ___grailAppNamed___: appNameOrNil asString create: false ].
 	ns isNil ifTrue: [ ^ nil ].
 	^ ns at: #'GrailSourceRegistry' otherwise: nil
+]
+
+{ #category : 'Grail-Canonical Classes' }
+importlib class >> ___sourceIsAsBuiltOf___: aName [
+	"Whether aName's source on disk is the source its classes were built from:
+	true for a module whose staleness cannot be judged (___isTrackedModule___:),
+	else whether the file's hash now is the recorded one.
+
+	Every part is read in aName's own namespace.  A stdlib module's hash is in
+	the shared base even while an app is current, and the app's registry has
+	none: comparing the shared hash now against the app's record refused every
+	rebuild of a stdlib method from inside an app, so no app class could take
+	typing.Generic as a secondary base (#2371)."
+
+	(self ___grailNeedsNamespaceOf___: aName) ifTrue: [
+		^ self ___grailInNamespaceOf___: aName do: [self ___sourceIsAsBuiltOf___: aName]].
+	(self ___isTrackedModule___: aName) ifFalse: [^ true].
+	^ (self ___sourceHashNowOf___: aName)
+		= (self ___canonicalModuleHashes___ at: aName asString otherwise: nil)
+
 ]
 
 { #category : 'Grail-Canonical Classes' }
@@ -12557,9 +12862,11 @@ importlib class >> pythonClassCensus [
 
 	The three source counts OVERLAP and do not sum to #total: a class typically
 	appears in more than one, and the closure can reach classes named by none of
-	them directly."
+	them directly.  Each counts only classes, as ``pythonClasses'' does: a C
+	extension's type the registries name as a base is not one."
 
-	| out reg mi seen |
+	| out reg mi seen classCount |
+	classCount := [:set | (set select: [:c | c isKindOf: Behavior]) size].
 	out := IdentityKeyValueDictionary new.
 	reg := self ___subclassRegistry___.
 	mi := self ___miRegistry___.
@@ -12567,12 +12874,12 @@ importlib class >> pythonClassCensus [
 	reg keysAndValuesDo: [:base :subs |
 		seen add: base.
 		subs do: [:s | seen add: s]].
-	out at: #fromSubclassRegistry put: seen size.
+	out at: #fromSubclassRegistry put: (classCount value: seen).
 	seen := IdentitySet new.
 	mi keysAndValuesDo: [:sub :entry |
 		seen add: sub.
 		self ___addMiEntry___: entry to: seen].
-	out at: #fromMiRegistry put: seen size.
+	out at: #fromMiRegistry put: (classCount value: seen).
 	seen := IdentitySet new.
 	self ___committedCanonicalClassesDo: [:each | seen add: each].
 	out at: #fromCanonicalClasses put: seen size.
@@ -12621,10 +12928,18 @@ importlib class >> pythonClasses [
 	the Smalltalk-defined Python bases a user class was rooted at (``class
 	MyInt(int)'' roots at AbstractPyInt).  Filtering to ``has a Python module''
 	would shrink the answer, which is the opposite of what an honest coverage
-	count needs.  Use ``pythonClassCensus'' for the per-source breakdown."
+	count needs.  Use ``pythonClassCensus'' for the per-source breakdown.
 
-	| out todo reg mi |
+	The one thing left out is what is not a CLASS, because every consumer sends
+	its members class messages.  A C extension's type is a ShimForeignObject, an
+	instance: ``class S(wheel.Box)'' registers it as S's base, and it answered
+	here until ``name'' failed on it.  It is still walked, so S is answered; it
+	is just not counted, as ___committedCanonicalClassesDo: skips an instance a
+	class decorator bound."
+
+	| out seen todo reg mi |
 	out := IdentitySet new.
+	seen := IdentitySet new.
 	todo := OrderedCollection new.
 	reg := self ___subclassRegistry___.
 	mi := self ___miRegistry___.
@@ -12637,8 +12952,9 @@ importlib class >> pythonClasses [
 	self ___committedCanonicalClassesDo: [:each | todo add: each].
 	[todo isEmpty] whileFalse: [ | c |
 		c := todo removeLast.
-		(c notNil and: [(out includes: c) not]) ifTrue: [
-			out add: c.
+		(c notNil and: [(seen includes: c) not]) ifTrue: [
+			seen add: c.
+			(c isKindOf: Behavior) ifTrue: [out add: c].
 			(reg at: c otherwise: nil) ifNotNil: [:subs | subs do: [:s | todo add: s]].
 			(mi at: c otherwise: nil) ifNotNil: [:entry |
 				self ___addMiEntry___: entry to: todo]]].

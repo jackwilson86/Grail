@@ -687,6 +687,17 @@ CPythonShim >> ___ellipsis [
 
 ]
 
+{ #category : 'Grail-CPython API' }
+CPythonShim >> ___emptyList: aList [
+	"Empty aList, the Grail list a real-layout copy was made from, before the
+	shim appends the copy's items to it: C changed the copy, and the caller's
+	list changes with it (the shim's list_origin_oop, #2301)."
+
+	aList size: 0.
+	^ 0
+
+]
+
 { #category : 'Grail-Wrapping' }
 CPythonShim >> ___fillByteArrayBody: aBody from: anEntry [
 	"Point a bytearray's PyByteArrayObject body at its bytes, anEntry being
@@ -2277,6 +2288,16 @@ CPythonShim >> foreignGetAttr: cPtr name: aString [
 ]
 
 { #category : 'Grail-Calling' }
+CPythonShim >> foreignIsBaseType: cPtr [
+	"Whether a wheel's TYPE has Py_TPFLAGS_BASETYPE, i.e. lets a class derive
+	from it.  nil when cPtr is not a wheel's type.  See shimForeignIsBaseType
+	in cpython.cc."
+
+	^ self ___shimUserAction: #shimForeignIsBaseType withArgs: { cPtr }
+
+]
+
+{ #category : 'Grail-Calling' }
 CPythonShim >> foreignOp: cPtr name: aDunder with: a with: b [
 	"``self <op> a'' on a wheel's own object, by its C slot: aDunder names the
 	operator (``__add__'', ``__radd__'', ``__getitem__'', ...), a and b are the
@@ -2336,6 +2357,16 @@ CPythonShim >> foreignProxyForPointer: ptrInt typeName: nameStr ops: anInteger [
 	p := self foreignProxyForPointer: ptrInt typeName: nameStr.
 	p ___compareHashBits: anInteger.
 	^ p
+
+]
+
+{ #category : 'Grail-Calling' }
+CPythonShim >> foreignSequenceCheck: cPtr [
+	"CPython's PySequence_Check of a wheel's own C object: false for a dict
+	subclass, else whether its type has sq_item.  nil when cPtr is not a
+	wheel's object.  See shimForeignSequenceCheck in cpython.cc."
+
+	^ self ___shimUserAction: #shimForeignSequenceCheck withArgs: { cPtr }
 
 ]
 
@@ -3015,7 +3046,8 @@ CPythonShim >> PyImport_ImportModuleLevel: name globals: globals locals: locals 
 	EXCEPT THE .so LOAD.  C is already running inside a user action, and
 	loading an extension is another one whose exec slot may import a third
 	(numpy.random: _bounded_integers -> bit_generator -> _common), past
-	GemStone's two in flight.  So the load is handed back
+	the two in flight GemStone allowed before 4.0.0.a8 (64 since).  So the
+	load is handed back
 	(GrailDynLoadRequest): the request is kept for ___pendingDynLoad, -1 tells
 	C to run shimDynLoad itself and call finishDynLoad:path:methodNames:,
 	and C asks again, when the module is registered.  Guarded: the import

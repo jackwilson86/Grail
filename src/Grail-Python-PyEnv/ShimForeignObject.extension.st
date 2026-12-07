@@ -26,8 +26,9 @@ ShimForeignObject >> ___callArrayDispatch: parts args: args kwargs: kwargs [
 
 	Doing it in C cost two user-action re-entries (the dispatcher, then the
 	implementation), so a numpy function written in Python that calls another
-	-- np.linspace, which calls np.ndim -- needed three, and GemStone allows
-	two (INT_MAX_USER_ACTION, error 2138).  Here neither costs one.  A
+	-- np.linspace, which calls np.ndim -- needed three, and GemStone allowed
+	two before 4.0.0.a8 (INT_MAX_USER_ACTION, error 2138; a8 allows 64).
+	Here neither costs one.  A
 	dispatcher also may be a generator, which C cannot iterate in a callback.
 
 	Any override goes to C, which hands the call to that __array_function__.
@@ -47,6 +48,19 @@ ShimForeignObject >> ___callArrayDispatch: parts args: args kwargs: kwargs [
 				(((builtins @env1:instance) @env1:hasattr: ((builtins @env1:instance) @env1:type: a)
 					_: '__array_function__') @env1:___isTruthy___) ifTrue: [^ nil]]].
 	^ Array @env0:with: ((parts @env0:at: 2) value: args value: kwargs)
+
+]
+
+{ #category : 'Grail-Python Protocol' }
+ShimForeignObject >> ___foreignIsSequence___ [
+	"Whether this wheel object passes CPython's PySequence_Check: its type has
+	sq_item and is not a dict subclass.  nil when C cannot say.
+
+	Grail cannot answer it from the proxy, which compiles every operator
+	dunder, __getitem__ included, whether the type's subscript is a
+	sequence's or a mapping's or absent.  reversed() asks it (#2313)."
+
+	^ (CPythonShim @env0:current) @env0:foreignSequenceCheck: cPtr
 
 ]
 
@@ -213,6 +227,25 @@ ShimForeignObject >> ___pyMetaclass___ [
 
 	^ [self ___pyAttrLoad___: #'__class__']
 		@env0:on: AbstractException do: [:ex | ex @env0:return: super ___pyMetaclass___]
+
+]
+
+{ #category : 'Grail-Error Messages' }
+ShimForeignObject >> ___pyTypeNameForError___ [
+	"The name ``'X' object is ...'' errors print: CPython's
+	Py_TYPE(o)->tp_name.  That is the C type's for a wheel's object --
+	``'rpds.HashTrieMap' object is not reversible'' -- and its metatype's for
+	a wheel's class, ``type'' or one such as numpy's _DTypeMeta.  Object's
+	answer named the Smalltalk class, ``'ShimForeignObject' object ...''
+	(#2313).  A type's proxy carries its own tp_name, so the name is the
+	type(self) proxy's; a Grail class there, ``type'', names itself."
+
+	| type |
+	type := self ___pyMetaclass___.
+	(type @env0:isKindOf: ShimForeignObject) ifTrue: [^ type @env0:typeName].
+	((type @env0:isKindOf: Behavior) and: [type @env0:~~ ShimForeignObject])
+		ifTrue: [^ type ___pyTpName___].
+	^ super ___pyTypeNameForError___
 
 ]
 

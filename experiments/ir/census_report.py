@@ -3,7 +3,7 @@ S=sys.argv[1]
 STRUCT=('classMethod','nestedDef')
 # What is still TEXT (P0.2): rows importlib records beside the def reasons.
 # None of them is a top-level def, so every def total below leaves them out.
-TEXT_PREFIXES=('ms:','cs:','th:','in:','lit:','by:','tx:','cp:','cpb:','cpms:')
+TEXT_PREFIXES=('ms:','msi:','msr:','cs:','th:','in:','lit:','by:','tx:','cp:','cpb:','cpms:','mh:','mc:')
 def is_text_row(k): return k.startswith(TEXT_PREFIXES)
 def is_cm(k): return k=='classMethod' or k.startswith('cm:')
 def load(files):
@@ -121,7 +121,6 @@ TRANSLATED={
     'moduleBody':'module body `initialize` (module statements, module-level class builds)',
     'rt:Grail-Class Methods':'class-body defs compiled from text at class build (carry `<grailPython>`)',
     'rt:Grail-MI-Inherited':'methods copied by recompiling their text (MI merge)',
-    'classHelper':'method-local class helpers (cut 76)',
     'doit':'`exec` / `eval` doits run during the import',
     'topLevelDef':'top-level defs compiled as text',
 }
@@ -176,6 +175,15 @@ def kind_table(c,prefix,head):
     for n,k in rows: out.append(f'| `{k}` | {n} | {100*n/tot:.1f}% |')
     out.append(f'| **total** | **{tot}** | |')
     return '\n'.join(out)
+def statement_table(c):
+    rows=sorted(((n,k[len('ms:'):]) for k,n in c.items() if k.startswith('ms:')),key=lambda r:(-r[0],r[1]))
+    tot=sum(n for n,_ in rows); tir=sum(c.get('msi:'+k,0) for _,k in rows)
+    out=['| statement | count | share | through IR | IR share |','| --- | ---: | ---: | ---: | ---: |']
+    for n,k in rows:
+        i=c.get('msi:'+k,0)
+        out.append(f'| `{k}` | {n} | {100*n/tot:.1f}% | {i} | {100*i/n:.1f}% |')
+    out.append(f'| **total** | **{tot}** | | **{tir}** | **{(100*tir/tot) if tot else 0:.1f}%** |')
+    return '\n'.join(out)
 def install_table(c):
     ir=c.get('in:IR+literal',0); txt=c.get('in:Grail-Class Methods',0)
     sup=sum(n for k,n in c.items() if k.startswith('in:') and k not in ('in:IR+literal','in:Grail-Class Methods'))
@@ -186,28 +194,54 @@ def install_table(c):
     out.append(f'| synthesized support methods compiled from text (accessors, tables, instantiation, ...) | {sup} | |')
     out.append(f'| (all text-compile literals) | {txt+sup} | {mb(c.get("lit:text",0))} |')
     return '\n'.join(out)
+def module_class_board(c):
+    """The ``mc:'' rows (importlib class >> ___irCensusModuleClasses___:):
+    every module-level class statement -- at the top of a module body or in a
+    module-level if, loop, try, with or match -- by shape.  These are what plan
+    step P4.4 moves from the statement seam's text helpers to the class-build
+    emitter's IR helper."""
+    n=c.get('mc:class',0)
+    out=[f'**{n}** module-level class statements (`mc:class`), {c.get("ms:ClassDef",0)} of them at the top of a module body '
+         f'(`ms:ClassDef`); {c.get("by:moduleBody:classBuild",0)/1e6:.2f} MB of module-body text is their class build. By shape:\n',
+         '| shape | classes | share |','| --- | ---: | ---: |']
+    rows=sorted(((v,k[3:]) for k,v in c.items() if k.startswith('mc:') and k!='mc:class'),key=lambda r:(-r[0],r[1]))
+    for v,k in rows: out.append(f'| `{k}` | {v} | {100*v/n:.1f}% |')
+    return '\n'.join(out)
 def text_board(c,label):
     out=[text_section(c,label)]
     out.append(f'### Module statements ({label})\n')
-    out.append('Every top-level statement of every module compiled, by kind. **All of them are text today**: the module body is one text `initialize` (P4). A top-level `def` is a statement here too -- it binds the name in `initialize` -- while its own method is IR.\n')
-    out.append(kind_table(c,'ms:','statement')+'\n')
+    out.append('Every top-level statement of every module compiled, by kind (`ms:`), and how many of them are BUILT THROUGH IR (`msi:`, P4.2). The rest are text: a statement of a kind P4.2 does not build (a def, a class, a try, ...) and one P4.2 refuses, for the reasons in the next table. A top-level `def` is a statement here too -- it binds the name in the module body -- while its own method is IR.\n')
+    out.append(statement_table(c)+'\n')
+    refused=sorted(((n,k[len('msr:'):]) for k,n in c.items() if k.startswith('msr:')),key=lambda r:(-r[0],r[1]))
+    if refused:
+        out.append('Why a statement of a kind P4.2 builds stayed text (`msr:<reason>`, `ModuleBodySeam class >> irRefusalOf:`):\n')
+        out.append('\n'.join(['| statements | reason |','| ---: | --- |']+[f'| {n} | `{r}` |' for n,r in refused])+'\n')
+    if c.get('mh:helper',0) or c.get('mh:fallback',0):
+        irh=c.get('mh:irHelper',0)
+        out.append(f'The statement seam (P4.1) compiled them as **{c.get("mh:helper",0)}** helper methods '
+                   f'(`mh:helper`), **{irh}** built through IR (`mh:irHelper`) and {c.get("mh:helper",0)-irh} compiled from text '
+                   f'({c.get("tx:moduleBody",0)} module-body text compiles in all), splitting '
+                   f'{c.get("mh:split",0)} groups over budget (`mh:split`); {c.get("mh:overBudget",0)} single statements '
+                   f'stay over budget (`mh:overBudget`), {c.get("mh:irFallback",0)} IR groups fell back to text (`mh:irFallback`) and '
+                   f'{c.get("mh:fallback",0)} bodies fell back to one text method (`mh:fallback`).\n')
+    if c.get('mc:class',0):
+        out.append(f'### Module-level class statements ({label})\n')
+        out.append(module_class_board(c)+'\n')
     out.append(f'### Class-body statements ({label})\n')
     out.append('Every statement directly in a class body, by kind, wherever the class is. **All are emitted as text** (P3): a def\'s method is built through IR, but the statement that installs it is text in the class build.\n')
     out.append(kind_table(c,'cs:','statement')+'\n')
-    th=c.get('th:helper',0)
-    out.append(f'### Text-helper class builds ({label})\n')
-    out.append(f'**{th}** class statements in an IR-built def were built as a compiled-text helper method (cut 76), '
-               f'{mb(c.get("by:classHelper",0))} MB over {c.get("tx:classHelper",0)} helper compiles. '
-               'Their enclosing defs count as `compiled` above, so this is the row that shows them. '
-               'Counted where the helper is built during the import; a deferred helper compiled at call time is not.\n')
     irh=c.get('th:irHelper',0)
-    out.append(f'**{irh}** method-local class helpers were BUILT THROUGH IR instead (P3.2, `ClassBuildIREmitter`), '
-               f'so the text-helper row above is the per-class fallback: {th} of {th+irh} helpers '
-               f'({(100.0*th/(th+irh)) if th+irh else 0:.1f}%) are still compiled from text. Why each one is, '
-               '(`th:text:<reason>`, `ClassDefAst >> ___irClassHelperTextReason___:`):\n')
-    reasons=sorted(((n,k[len('th:text:'):]) for k,n in c.items() if k.startswith('th:text:')),reverse=True)
-    rows=['| helpers | reason |','| ---: | --- |']+[f'| {n} | `{r}` |' for n,r in reasons]
-    out.append('\n'.join(rows)+'\n')
+    out.append(f'### Method-local class helpers ({label})\n')
+    out.append(f'**{irh}** class statements in an IR-built def were built as a helper method through IR '
+               f'(P3.2, `ClassBuildIREmitter`; `th:irHelper`), and {c.get("th:irNestedHelper",0)} classes nested in one '
+               f'(`th:irNestedHelper`). The compiled-text helper that took a class the IR helper could not build '
+               '(`th:helper`, `th:text:<reason>`) was deleted in plan P3.7c: such a class now refuses its def, which is '
+               'compiled from text, under a `classDef:irHelper:<reason>` row in the def table above '
+               '(`ClassDefAst >> ___irClassHelperReason___:`).\n')
+    reasons=sorted(((n,k[len('classDef:irHelper:'):]) for k,n in c.items() if k.startswith('classDef:irHelper:')),reverse=True)
+    if reasons:
+        rows=['| defs | reason |','| ---: | --- |']+[f'| {n} | `{r}` |' for n,r in reasons]
+        out.append('\n'.join(rows)+'\n')
     out.append(f'### Class-method installs ({label})\n')
     out.append(install_table(c)+'\n')
     out.append(f'### Methods copied onto another class ({label})\n')
@@ -323,7 +357,7 @@ for share,t,m,comp,cm,blk in rows:
     lines.append(f'| {m} | {t} | {comp} | {100*share:.0f}% | {cm} | `{blk[1]}` ({blk[0]}) |')
 lines.append('')
 lines.append('## What is still text\n')
-lines.append('The def rows above say which METHODS go through IR. Everything else Grail compiles is still Smalltalk text: module bodies, class bodies, method-local class helpers, doits, the text twin each IR method carries, and templated support code. These rows measure it (plan item P0.2). The flags are the same: IR forced on, census on, imports only. `importlib ___irCensus___` holds them beside the def reasons as `ms:` (module statements), `cs:` (class-body statements), `th:helper`, `in:` (install statements), `lit:` (their literals) and `by:` / `tx:` (characters and compiles per kind of compiled source).\n')
+lines.append('The def rows above say which METHODS go through IR. Everything else Grail compiles is still Smalltalk text: module bodies, class bodies, method-local class helpers, doits, the text twin each IR method carries, and templated support code. These rows measure it (plan item P0.2). The flags are the same: IR forced on, census on, imports only. `importlib ___irCensus___` holds them beside the def reasons as `ms:` (module statements), `cs:` (class-body statements), `th:irHelper`, `in:` (install statements), `lit:` (their literals) and `by:` / `tx:` (characters and compiles per kind of compiled source).\n')
 lines.append('**Bytes are counted per compile, so a corpus figure is what an import of it compiles.** A class-body method compiled from text is counted twice, honestly: once as a literal inside the module body, and again when the class build compiles it. The `by:rt:` kinds are compiles made while a module body runs (`Behavior >> ___compileMethod:category:scope:`), attributed to that module; a handful made outside any import are attributed to `?`.\n')
 lines.append('## Corpus 1 (stdlib): what is still text\n')
 lines.append(text_board(std[0],'stdlib')+'\n')

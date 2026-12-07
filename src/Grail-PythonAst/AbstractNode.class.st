@@ -573,6 +573,24 @@ AbstractNode >> ___builtinsAreOverridden___ [
 ]
 
 { #category : 'Grail-codegen helpers' }
+AbstractNode >> ___catchTargetUnbindsAClassBodyName___: aNameSymbol [
+	"Is ``except X as NAME'' (or ``except*'') bound on the CLASS being built
+	-- a class-body handler, whose store is the definitional store -- so that
+	PEP 3110's implicit ``del NAME'' must remove the class attribute (#2305)?
+	The third of the store routes, beside ___catchTargetUnbindsALocal___: and
+	___catchTargetUnbindsAModuleName___:, and decided in the same order as
+	the store: a module route wins.
+
+	Not by storing nil, which would leave a BOUND nil, but through
+	``___classBodyExceptTargetDelete___:'', CPython's ``NAME = None; del
+	NAME''."
+
+	^ (self ___nameStoreRoutesToModule___: aNameSymbol asSymbol) not
+		and: [self ___inClassBodyRuntimeScope___]
+
+]
+
+{ #category : 'Grail-codegen helpers' }
 AbstractNode >> ___catchTargetUnbindsALocal___: aNameSymbol [
 	"Is ``except X as NAME'' bound to a plain local temp, so that PEP 3110's
 	implicit ``del NAME'' can be emitted as ``NAME := nil''?
@@ -580,8 +598,9 @@ AbstractNode >> ___catchTargetUnbindsALocal___: aNameSymbol [
 	Only the LOCAL case is unbound that way.  A module-routed or class-body
 	target lives in a dynamic instVar / definitional store, where nil is a
 	BOUND nil rather than an absent name, so storing one would answer nil to a
-	later read instead of raising -- a worse answer than leaving the stale
-	binding.  Those keep the traceback-snapshot removal alone."
+	later read instead of raising.  Those are unbound by a real delete:
+	___catchTargetUnbindsAModuleName___: and
+	___catchTargetUnbindsAClassBodyName___:."
 
 	^ (self ___nameStoreRoutesToModule___: aNameSymbol asSymbol) not
 		and: [self ___inClassBodyRuntimeScope___ not]
@@ -593,11 +612,33 @@ AbstractNode >> ___catchTargetUnbindsAModuleName___: aNameSymbol [
 	"Is ``except X as NAME'' bound in the MODULE -- a ``global''-declared or
 	module-level name -- so that PEP 3110's implicit ``del NAME'' must remove
 	the module binding?  The twin of ___catchTargetUnbindsALocal___: for the
-	other store route; a class-body target is neither (its definitional store
-	keeps the binding, as before)."
+	other store route; a class-body target is
+	___catchTargetUnbindsAClassBodyName___:'s."
 
 	^ (self ___nameStoreRoutesToModule___: aNameSymbol asSymbol)
 		and: [self ___inClassBodyRuntimeScope___ not]
+
+]
+
+{ #category : 'Grail-Class Body' }
+AbstractNode >> ___classBodyScope___ [
+	"The ClassDefAst whose BODY is the scope this node is evaluated in, or nil
+	when a def's or lambda's body comes first.  A def's decorators and defaults
+	and a lambda's defaults belong to the scope around them (AbstractNode >>
+	___functionBodyHolds___:), so ``g = lambda v=(w := label): v'' in a class
+	body answers that class (#2345).  So do a class's own decorators, bases and
+	keywords: ``@d := deco'' on a class inside a method binds the method's
+	local, not anything of the class it decorates."
+
+	| node child |
+	child := self.
+	node := self parent.
+	[node notNil] whileTrue: [
+		(node ___functionBodyHolds___: child) ifTrue: [^ nil].
+		((node isKindOf: ClassDefAst) and: [child == node body]) ifTrue: [^ node].
+		child := node.
+		node := node parent].
+	^ nil
 
 ]
 
@@ -1159,6 +1200,39 @@ AbstractNode >> ___emitExecutionRecordOf___: anAnnotation on: e [
 ]
 
 { #category : 'Grail-IR Codegen' }
+AbstractNode >> ___emitIRCatchingCodeOn___: aBuilder [
+	"The ``PyCode name: ... filename: ... firstlineno: ...'' node naming the
+	frame that CATCHES an exception at this node -- an except clause's entry,
+	an except* handler's, a with statement's __exit__ traceback -- or nil
+	where there is no frame to name.  The IR twin of the frame the text names
+	in TryAst >> ___emitPushCatchingFrameOn___:target: and WithAst >>
+	___emitExitTracebackOn___:, by the same rule:
+
+	  * in a function, the function: its name and first line;
+	  * at MODULE scope, CPython's ``<module>'', first line 1 (P4.3b).  The IR
+	    path had no module-scope try or with until the statement seam built
+	    them, and answered nil there, so an exception caught at module scope
+	    had no traceback at all -- ``e.__traceback__'' None, where the text
+	    gives the ``<module>'' frame;
+	  * in a CLASS BODY's runtime try or with (P3.4), the class (P4.4b).  A
+	    class body is built through IR only in the class's own IR helper,
+	    which is CPython's class-body frame (#2348).  The text arm names the
+	    enclosing frame there, as it has no class-body frame;
+	  * anywhere else, nil."
+
+	| frame |
+	frame := self ___irCatchingFrame___.
+	frame isNil ifTrue: [^ nil].
+	^ aBuilder
+		send: #'name:filename:firstlineno:' to: (aBuilder globalNamed: #PyCode)
+		with: { aBuilder obj: (frame at: 1).
+			aBuilder obj: (CallAst sourcePath ifNil: ['<grail>']).
+			aBuilder obj: (frame at: 2) }
+		env: 0
+
+]
+
+{ #category : 'Grail-IR Codegen' }
 AbstractNode >> ___emitIRChunkedArrayOf___: irValues on: aBuilder [
 	"The IR twin of ___printElementsArrayOf___:on: -- one array node when there
 	are at most ___braceChunkSize___ values, else array nodes of that size
@@ -1192,7 +1266,7 @@ AbstractNode >> ___emitIRClassBodyRuntimeClassOn___: aBuilder [
 	is a temp of the helper or of a block the class build opened, so it is read
 	through the class build's own emitter (PyMethodIRBuilder >>
 	classBuildEmitter), which resolves a name exactly as the Smalltalk compiler
-	resolves it in the text helper.  With no class build, the name is a global,
+	resolves it in the text arm's class build.  With no class build, the name is a global,
 	as the text would compile it."
 
 	| name |
@@ -1274,18 +1348,31 @@ AbstractNode >> ___emitIRElementsArrayOn___: aBuilder elts: aCollection starRuns
 	aStarRunBlock -- a call's arguments check their splats as a call's
 	(CallAst >> ___emitIRArgumentsArrayOn___:)."
 
-	| acc |
+	| acc plain flush |
 	(aCollection anySatisfy: [:e | e isKindOf: StarredAst]) ifFalse: [
 		^ self ___emitIRChunkedArrayOf___:
 			(aCollection collect: [:e | e ___emitIRValueOn___: aBuilder])
 			on: aBuilder].
+	"A RUN of plain elements between splats is ONE array, chunked as a brace
+	is, as printArgumentsArrayOn: writes it: one ``,'' link per element nested
+	the chain as deep as the call is wide, and a module-level call of 2,500
+	arguments around two splats was ``CompileError 1001, expression nesting
+	too deep'' (tests/python/large_call_arity.py, #1540), which the text had
+	already fixed.  The values are built in source order either way."
 	acc := aBuilder arrayOf: #().
+	plain := OrderedCollection new.
+	flush := [
+		plain isEmpty ifFalse: [
+			acc := aBuilder send: #, to: acc
+				with: { self ___emitIRChunkedArrayOf___: plain asArray on: aBuilder } env: 0.
+			plain := OrderedCollection new]].
 	aCollection do: [:e |
-		| run |
-		run := (e isKindOf: StarredAst)
-			ifTrue: [aStarRunBlock value: e]
-			ifFalse: [aBuilder arrayOf: { e ___emitIRValueOn___: aBuilder }].
-		acc := aBuilder send: #, to: acc with: { run } env: 0].
+		(e isKindOf: StarredAst)
+			ifTrue: [
+				flush value.
+				acc := aBuilder send: #, to: acc with: { aStarRunBlock value: e } env: 0]
+			ifFalse: [plain add: (e ___emitIRValueOn___: aBuilder)]].
+	flush value.
 	^ acc
 
 ]
@@ -1396,7 +1483,7 @@ AbstractNode >> ___emitIRModuleScopeStoreOf___: aNameSymbol from: aValueNode on:
 	(test.test_global test_caught_exception, OK -> ERROR on the flag-on arm).
 
 	Shared by the except-as, with-as and for-target bindings exactly as the
-	text helper is, so the three cannot drift apart from each other or from
+	text emit is, so the three cannot drift apart from each other or from
 	the text.
 
 	ANSWERS A NODE; IT DOES NOT APPEND ONE.  Every arm is a send:/assign:
@@ -1955,6 +2042,36 @@ AbstractNode >> ___foldedLiteral___ [
 
 ]
 
+{ #category : 'Grail-scoping' }
+AbstractNode >> ___frameScope___ [
+	"The scope this node runs in, read off the parent chain: the LambdaAst or
+	FunctionDefAst whose BODY holds it, the ClassDefAst whose body does, or
+	nil at module scope.  It is what a frame call asks -- locals(), vars(),
+	dir(), a bare eval() or exec(), a zero-argument super() (CallAst).
+
+	Only a BODY ends the walk (___functionBodyHolds___:, #2357): a lambda's
+	defaults, and a def's decorators, defaults and annotations, are evaluated
+	by the scope around them.  A comprehension is passed through: CPython
+	inlines one into a function (PEP 709), and the callers that need its
+	targets ask ___enclosingComprehensionTargetNames___ for them.
+
+	Read off the tree rather than the compile context because
+	``CallAst functionBeingCompiled'' is the ENCLOSING def inside a lambda, and
+	inside a method-local class body too: the frame calls asked it, and so
+	answered with the enclosing function's names in both (#2326, #2341)."
+
+	| child node |
+	child := self.
+	node := parent.
+	[node notNil] whileTrue: [
+		(node ___functionBodyHolds___: child) ifTrue: [^ node].
+		((node isKindOf: ClassDefAst) and: [child == node body]) ifTrue: [^ node].
+		child := node.
+		node := node parent].
+	^ nil
+
+]
+
 { #category : 'Grail-codegen helpers' }
 AbstractNode >> ___functionBindsParameter___: funcAst named: aSymbol [
 	"True iff aSymbol is a PARAMETER of funcAst -- positional-only,
@@ -2034,6 +2151,23 @@ AbstractNode >> ___functionBindsPythonLocal___: funcAst named: aSymbol [
 		(writesSet notNil and: [writesSet includes: aSymbol asSymbol])
 			ifTrue: [^ true]
 	].
+	^ false
+
+]
+
+{ #category : 'Grail-scoping' }
+AbstractNode >> ___functionBodyHolds___: aNode [
+	"Whether a parent walk arriving here from aNode is leaving a FUNCTION
+	scope -- a def's or a lambda's body -- rather than coming up through the
+	parts the enclosing scope evaluates: a def's decorators, defaults and
+	annotations, a lambda's defaults.  False for every node that is not a def
+	or a lambda; FunctionDefAst and LambdaAst answer for their bodies.
+
+	The class-body walks ask this instead of stopping at any def or lambda.
+	A walrus in ``lambda v=(w := label): v'' in a class body binds a class
+	attribute in CPython (#2345): the default is evaluated where the lambda
+	is written, and only the body skips the class."
+
 	^ false
 
 ]
@@ -2519,18 +2653,15 @@ AbstractNode >> ___inClassBodyAttributeValueScope___ [
 	emit, and it is this walk that keeps class-attribute routing off that def's
 	genuine locals.
 
-	LambdaAst ends the walk as well as FunctionDefAst: a walrus in a class-body
-	lambda (``f = lambda: (n := 1)'') binds inside the lambda, which does have a
-	Smalltalk temp for it."
+	A lambda's BODY ends the walk as a def's body does: a walrus in a
+	class-body lambda (``f = lambda: (n := 1)'') binds inside the lambda, which
+	does have a Smalltalk temp for it.  Their DEFAULTS do not, nor a def's
+	decorators: the class body evaluates those, so ``lambda v=(w := label): v''
+	binds the class attribute ``w'' (#2345).  Ending the walk at any lambda
+	emitted a bare ``w := label'' into the class build, an undeclared temp, and
+	the whole module failed to compile."
 
-	| node |
-	node := self parent.
-	[node notNil] whileTrue: [
-		((node isKindOf: FunctionDefAst) or: [node isKindOf: LambdaAst])
-			ifTrue: [^ false].
-		(node isKindOf: ClassDefAst) ifTrue: [^ true].
-		node := node parent].
-	^ false
+	^ self ___classBodyScope___ notNil
 
 ]
 
@@ -2543,17 +2674,18 @@ AbstractNode >> ___inClassBodyRuntimeScope___ [
 
 	The flag stays set for the whole statement emit, INCLUDING any nested def
 	or class, so this scope test is what keeps the class-attribute routing off
-	genuine locals: walking out, the first FunctionDefAst-or-ClassDefAst
-	reached must be the ClassDefAst."
+	genuine locals: walking out, the first function body or ClassDefAst reached
+	must be the ClassDefAst.
 
-	| node |
+	A function body is a def's OR a lambda's (AbstractNode >>
+	___functionBodyHolds___:).  Only a def's used to count, so a walrus in a
+	lambda's body in a class-body ``for'' or ``with'' -- ``g = lambda: (w :=
+	1)'' -- stored a class attribute ``w'' instead of the lambda's own temp.
+	And only a BODY counts: a def's or lambda's defaults are the class body's
+	to evaluate, so a walrus there binds the class attribute (#2345)."
+
 	CallAst classBodyRuntimeClass ifNil: [^ false].
-	node := self parent.
-	[node notNil] whileTrue: [
-		(node isKindOf: FunctionDefAst) ifTrue: [^ false].
-		(node isKindOf: ClassDefAst) ifTrue: [^ true].
-		node := node parent].
-	^ false
+	^ self ___classBodyScope___ notNil
 
 ]
 
@@ -2563,6 +2695,27 @@ AbstractNode >> ___inferredTypeName___ [
 	can tell from its shape alone -- CPython's infer_type (Python/codegen.c)
 	-- or nil.  What the missed-comma warnings name."
 
+	^ nil
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+AbstractNode >> ___irCatchingFrame___ [
+	"{ name. first line } of the frame that catches an exception at this node,
+	or nil where there is none to name -- ___emitIRCatchingCodeOn___:'s rule:
+	in a CLASS BODY, the class (P4.4b): its body is built through IR only in
+	the class's IR helper, which is the class-body frame (#2348), first line
+	its first decorator's as CPython's co_firstlineno; else the function being
+	compiled; ``<module>'', 1 at module scope (P4.3b); nil otherwise."
+
+	| func cls |
+	cls := self ___classBodyScope___.
+	cls notNil ifTrue: [
+		^ { cls name asString. cls ___decoratedFirstLine___ ifNil: [cls beginLine] }].
+	func := CallAst functionBeingCompiled.
+	func notNil ifTrue: [^ { func name asString. func beginLine }].
+	(CallAst moduleBodyBeingCompiled and: [self ___classBodyScope___ isNil])
+		ifTrue: [^ { '<module>'. 1 }].
 	^ nil
 
 ]
@@ -3206,14 +3359,27 @@ AbstractNode >> ___nearestEnclosingScopeDeclaresGlobal___: aSymbol [
 	        x = 13        # rebinds the MODULE x; Global gets no ''x'' attribute
 
 	Grail read the declaration for neither part: it bound x as a class
-	attribute and left the module binding at 12."
+	attribute and left the module binding at 12.
 
-	| node |
+	A def or lambda is the nearest scope only when the walk leaves its BODY.
+	Its defaults are evaluated in the scope around it, so in
+
+	    class C:
+	        global w
+	        g = lambda v=(w := 1): v
+
+	the walrus rebinds the module's ``w'' (#2345); stopping at the lambda
+	answered false, and the store became the class attribute."
+
+	| node child |
+	child := self.
 	node := parent.
 	[node notNil] whileTrue: [
-		(node isKindOf: LambdaAst) ifTrue: [^ false].
-		((node isKindOf: FunctionDefAst) or: [node isKindOf: ClassDefAst])
-			ifTrue: [^ self ___scopeNodeDeclaresGlobal___: node named: aSymbol].
+		((node isKindOf: LambdaAst) and: [node ___functionBodyHolds___: child])
+			ifTrue: [^ false].
+		(((node isKindOf: FunctionDefAst) and: [node ___functionBodyHolds___: child])
+			or: [node isKindOf: ClassDefAst])
+				ifTrue: [^ self ___scopeNodeDeclaresGlobal___: node named: aSymbol].
 		"THE MODULE BODY IS A SCOPE TOO, and it is the one that answers for a
 		declaration written at top level.  Reaching the top used to answer
 		false, which is wrong wherever the module body can carry a ``global''
@@ -3235,6 +3401,7 @@ AbstractNode >> ___nearestEnclosingScopeDeclaresGlobal___: aSymbol [
 		the module, which is where a module-level name already goes."
 		(node isKindOf: ModuleAst) ifTrue: [
 			^ self ___scopeNodeDeclaresGlobal___: node named: aSymbol].
+		child := node.
 		node := node parent.
 	].
 	^ false
@@ -4061,6 +4228,31 @@ AbstractNode >> emitNameStoreOn: aStream target: aNameAst rhs: rhsSource [
 				nextPutAll: rhsSource;
 				nextPutAll: ')'.
 			^ self].
+	"A walrus in a class body whose name the body declared ``global'' or
+	``nonlocal'' is not a class attribute either (#2345).  ``global'' in a DOIT
+	is not a module store above, so it goes where AssignAst's doit branch
+	sends ``global w; w = v'', the exec's scope and globals.  ``nonlocal'' is the
+	enclosing function's temp, which the class body is printed inside, so the
+	bare store at the end is the binding.  Only while the class build itself is
+	emitted: a method's default miss arm is the value-only branch below."
+	((self isKindOf: NamedExprAst)
+		and: [(CallAst inClassBodyValueEmit == true or: [CallAst classBodyRuntimeClass notNil])
+		and: [self ___classBodyScope___ notNil]]) ifTrue: [
+		(ModuleAst compilingDoitScope notNil
+			and: [aNameAst ___nearestEnclosingScopeDeclaresGlobal___: aNameAst id])
+				ifTrue: [
+					aStream
+						nextPutAll: '(NameError @env0:___storeDoitGlobal___: ''';
+						nextPutAll: aNameAst id asString;
+						nextPutAll: ''' value: (';
+						nextPutAll: rhsSource;
+						nextPutAll: ') scope: ___pyGlobals___)'.
+					^ self].
+		(self ___classBodyScope___ ___classBodyDeclaresNonlocal___: aNameAst id asSymbol)
+			ifTrue: [
+				aNameAst printSmalltalkOn: aStream.
+				aStream nextPutAll: ' := '; nextPutAll: rhsSource.
+				^ self]].
 	"A CLASS BODY has no temp to bind either -- ClassDefAst emits the statement
 	straight into the class-build code -- so the same reasoning as the module
 	branch applies one scope in, and ___emitModuleScopeStoreOf___: already had
@@ -4100,6 +4292,18 @@ AbstractNode >> emitNameStoreOn: aStream target: aNameAst rhs: rhsSource [
 			nextPutAll: rhsSource;
 			nextPutAll: '))'.
 		^ self].
+	"A walrus whose scope is a class body, emitted OUTSIDE the class build.  A
+	class-body method's default is the one such place: the method carries the
+	expression again as the miss arm of its class-side default table
+	(FunctionDefAst >> emitDefTimeDefaultFor:node:on:), and there no class
+	namespace is in reach.  A bare ``w := v'' named an undeclared temp, or
+	worse an enclosing def's same-named one (#2345).  The class body has
+	already bound the name when it evaluated the default, so the arm answers
+	the value."
+	((self isKindOf: NamedExprAst) and: [self ___inClassBodyAttributeValueScope___])
+		ifTrue: [
+			aStream nextPut: $(; nextPutAll: rhsSource; nextPut: $).
+			^ self].
 	aNameAst printSmalltalkOn: aStream.
 	aStream nextPutAll: ' := '; nextPutAll: rhsSource
 
@@ -4169,7 +4373,7 @@ AbstractNode >> emitTupleElementStoreOn: aStream target: aTarget holder: holder 
 		otherwise falls through to dynamic-instVar storage."
 		((aTarget value isKindOf: NameAst)
 			and: [(CallAst isSelfReference: aTarget value id)
-				and: [(aTarget value ___boundInNestedFunction___: aTarget value id) not]]) ifTrue: [
+				and: [(aTarget value ___namesNoReceiver___: aTarget value id) not]]) ifTrue: [
 			"A slot (declared __slots__, or inferred under GRAIL_INFERRED_SLOTS)
 			-> the accessor send."
 			(CallAst ___inferredSlotAccessorFor___: aTarget value attr: aTarget ___mangledAttr___) ifNotNil: [:acc |

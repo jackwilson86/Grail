@@ -534,7 +534,8 @@ repr(d.same_object(d.add, d.add))') equals: 'True'
 CPythonShimTestCase >> testAnArgumentWithNdarraysArrayFunctionIsNotAnOverride [
 	"An argument whose __array_function__ is ndarray's -- the default -- or that has none
 	(a wheel object without one, a Grail int) lets Grail call the implementation itself,
-	as numpy's C does; nested four deep, so a wrong answer would reach the nesting limit."
+	as numpy's C does; nested four deep, so a wrong answer reached the nesting limit of
+	two that GemStone had before 4.0.0.a8."
 
 	| soPath |
 	soPath := importlib grailDir , '/lib/_grail_demo.so'.
@@ -686,7 +687,8 @@ CPythonShimTestCase >> testANumpyFunctionCallsItsImplementationFromGrail [
 	called from Grail runs its dispatcher and implementation in Grail
 	(ShimForeignObject>>___callArrayDispatch:args:kwargs:).  Through C each call cost two
 	user-action re-entries, so a Python-written numpy function calling another needed a
-	third, which GemStone refuses (INT_MAX_USER_ACTION, error 2138): np.linspace failed.
+	third, which GemStone refused before 4.0.0.a8 (INT_MAX_USER_ACTION was 2, error 2138):
+	np.linspace failed.  testUserActionsNestSixtyFourDeep checks the limit itself.
 	Four levels deep here."
 
 	| soPath |
@@ -2647,10 +2649,11 @@ CPythonShimTestCase >> testDynLoadGrailDemo [
 	methodNames := System userAction: #shimDynLoad withArgs: { soPath . '_grail_demo' }.
 	self assert: (methodNames isKindOf: Array).
 	self assert: methodNames asSortedCollection asArray
-		equals: #('add' 'as_long_overflow' 'capi' 'cython' 'descr_def_name' 'dict_values_inline' 'dot_product'
-			'float_inline' 'function_name' 'getattr_in_c' 'give_singletons' 'interp_matches'
-			'is_cell' 'make_box' 'make_nohash' 'make_plain' 'match_kw' 'optional_attr' 'same_object' 'scale'
-			'seq_fast_len' 'setattr_in_c' 'sig_demo' 'singletons' 'sum_inline' 'unicode_compare').
+		equals: #('add' 'append_to' 'append_to_kept' 'as_long_overflow' 'capi' 'cython' 'descr_def_name'
+			'dict_values_inline' 'dot_product' 'float_inline' 'function_name' 'getattr_in_c' 'give_singletons'
+			'interp_matches' 'is_cell' 'keep' 'kept' 'make_box' 'make_nohash' 'make_plain' 'match_kw'
+			'optional_attr' 'same_object' 'scale' 'seq_fast_len' 'setattr_in_c' 'sig_demo' 'singletons'
+			'sum_inline' 'unicode_compare').
 
 ]
 
@@ -3732,6 +3735,77 @@ CPythonShimTestCase >> testListAsTuple [
 
 ]
 
+{ #category : 'Grail-Tests - NumPy Stage 3' }
+CPythonShimTestCase >> testListAWheelChangesReachesTheCallersList [
+	"A list a wheel changes is the caller's list changed, as in CPython (#2301):
+	one the wheel keeps, when it comes back and when the wheel lets go of it,
+	and one it changes in place as an argument."
+
+	| soPath |
+	soPath := importlib grailDir , '/lib/_grail_demo.so'.
+	(GsFile existsOnServer: soPath) ifFalse: [^ self skip: 'lib/_grail_demo.so not built'].
+	self assert: (self eval: 'import _grail_demo as d
+a = [1]
+d.keep(a)
+d.append_to_kept(2)
+r1 = (d.kept() is a, a[:])
+d.append_to_kept(3)
+d.keep(None)
+r2 = a[:]
+b = [0]
+d.append_to(b, 9)
+repr((r1, r2, b))')
+		equals: '((True, [1, 2]), [1, 2, 3], [0, 9])'
+
+]
+
+{ #category : 'Grail-Tests - NumPy Stage 3' }
+CPythonShimTestCase >> testListAWheelKeepsComesBackAsTheCallersList [
+	"A list a wheel keeps and hands back is the list Python gave it, nested
+	ones too, and a change made in Python shows in it (#2301): rpds-py's
+	HashTrieMap.fromkeys(keys, []) answered a new list for every m[k]."
+
+	| soPath |
+	soPath := importlib grailDir , '/lib/_grail_demo.so'.
+	(GsFile existsOnServer: soPath) ifFalse: [^ self skip: 'lib/_grail_demo.so not built'].
+	self assert: (self eval: 'import _grail_demo as d
+a = [1]
+d.keep(a)
+r1 = d.kept() is a
+a.append(2)
+r2 = d.kept() is a
+inner = [3]
+outer = [inner, 4]
+d.keep(outer)
+r3 = d.kept() is outer and d.kept()[0] is inner
+d.keep(None)
+repr((r1, r2, a, r3))')
+		equals: '(True, True, [1, 2], True)'
+
+]
+
+{ #category : 'Grail-Tests - NumPy Stage 3' }
+CPythonShimTestCase >> testListBothSidesChangedComesBackAsANewList [
+	"A kept list that Python and the wheel have both changed comes back as a
+	new list, and the caller's keeps Python's change (#2301).  CPython
+	answers the one list with both changes; the wheel's copy cannot see
+	Python's, so neither is written over the other."
+
+	| soPath |
+	soPath := importlib grailDir , '/lib/_grail_demo.so'.
+	(GsFile existsOnServer: soPath) ifFalse: [^ self skip: 'lib/_grail_demo.so not built'].
+	self assert: (self eval: 'import _grail_demo as d
+a = [1]
+d.keep(a)
+a.append(2)
+d.append_to_kept(3)
+k = d.kept()
+d.keep(None)
+repr((k is a, a, k))')
+		equals: '(False, [1, 2], [1, 3])'
+
+]
+
 { #category : 'Grail-Tests - List API' }
 CPythonShimTestCase >> testListGetSlice [
 	"PyList_GetSlice returns a clamped sub-list."
@@ -4432,6 +4506,55 @@ repr((reversed(d.Cell(5)), reversed(Sub(7)), reversed(Own(1)), blocked()))')
 
 ]
 
+{ #category : 'Grail-Tests - NumPy Stage 3' }
+CPythonShimTestCase >> testReversedOfAWheelClassIsNotReversible [
+	"reversed() of a wheel's CLASS is refused as CPython refuses it: the class's
+	type, ``type'', has no sq_item, so it is ``not reversible'' (#2314).  Grail
+	asked the class's proxy for __getitem__, which it has, and reported the
+	length check's ``has no len()'' instead.  The expected strings are CPython
+	3.14's, from _grail_demo built against it."
+
+	| soPath |
+	soPath := importlib grailDir , '/lib/_grail_demo.so'.
+	(GsFile existsOnServer: soPath) ifFalse: [^ self skip: 'lib/_grail_demo.so not built'].
+	self assert: (self eval: 'import _grail_demo as d
+def r(x):
+    try:
+        return list(reversed(x))
+    except TypeError as e:
+        return str(e)
+repr((r(d.Pmap), r(d.Row), r(d.Box)))')
+		equals: '("''type'' object is not reversible", "''type'' object is not reversible", "''type'' object is not reversible")'
+
+]
+
+{ #category : 'Grail-Tests - NumPy Stage 3' }
+CPythonShimTestCase >> testReversedRefusesAWheelObjectThatIsNotASequence [
+	"reversed() of a wheel's object with no __reversed__ takes it only when
+	CPython's PySequence_Check does: its type has sq_item and is not a dict
+	subclass (#2313).  Grail asked the proxy for __getitem__, which every proxy
+	has, and built a reversed object that failed only when iterated -- rpds-py's
+	HashTrieMap with a KeyError, its Queue with ``not subscriptable''.
+
+	Pmap is HashTrieMap's shape, a spec type whose subscript is mp_subscript;
+	Box has a mapping subscript too, and Plain none at all.  Row's sq_item makes
+	it a sequence, so it is reversed.  The expected strings are CPython 3.14's,
+	from _grail_demo built against it."
+
+	| soPath |
+	soPath := importlib grailDir , '/lib/_grail_demo.so'.
+	(GsFile existsOnServer: soPath) ifFalse: [^ self skip: 'lib/_grail_demo.so not built'].
+	self assert: (self eval: 'import _grail_demo as d
+def r(x):
+    try:
+        return list(reversed(x))
+    except TypeError as e:
+        return str(e)
+repr((r(d.Pmap({''a'': 1})), r(d.make_plain()), r(d.make_box([1, 2])), r(d.Row([1, 2, 3]))))')
+		equals: '("''_grail_demo.Pmap'' object is not reversible", "''_grail_demo.Plain'' object is not reversible", "''_grail_demo.Box'' object is not reversible", [3, 2, 1])'
+
+]
+
 { #category : 'Grail-Tests - Rich Comparison' }
 CPythonShimTestCase >> testRichCompareFloatLt [
 	"1.5 < 2.5 is true."
@@ -5120,6 +5243,36 @@ CPythonShimTestCase >> testStrString [
 
 ]
 
+{ #category : 'Grail-Tests - NumPy Stage 3' }
+CPythonShimTestCase >> testSubclassingAWheelTypeWithoutBaseTypeIsRefused [
+	"A class statement or a type() call whose bases include a wheel's type
+	without Py_TPFLAGS_BASETYPE raises CPython's best_base TypeError, naming
+	the type's tp_name, wherever it stands among the bases.  A PyO3
+	#[pyclass] has the flag only when declared with `subclass', so rpds-py's
+	List is refused; Grail built a ShimForeignSubclass over it (#2315).  Box
+	has the flag and is still a base.  The expected strings are CPython
+	3.14's, from _grail_demo built against it."
+
+	| soPath |
+	soPath := importlib grailDir , '/lib/_grail_demo.so'.
+	(GsFile existsOnServer: soPath) ifFalse: [^ self skip: 'lib/_grail_demo.so not built'].
+	self assert: (self eval: 'import _grail_demo as d
+def sub(*bases):
+    try:
+        class S(*bases): pass
+        return S.__name__
+    except TypeError as e:
+        return str(e)
+def typ(*bases):
+    try:
+        return type(''T'', bases, {}).__name__
+    except TypeError as e:
+        return str(e)
+repr((sub(d.Row), sub(d.Pmap), sub(type(d.make_plain())), sub(object, d.Row), sub(d.Box), typ(d.Row), typ(d.Box)))')
+		equals: '("type ''_grail_demo.Row'' is not an acceptable base type", "type ''_grail_demo.Pmap'' is not an acceptable base type", "type ''_grail_demo.Plain'' is not an acceptable base type", "type ''_grail_demo.Row'' is not an acceptable base type", ''S'', "type ''_grail_demo.Row'' is not an acceptable base type", ''T'')'
+
+]
+
 { #category : 'Grail-Tests - Wrapper lifetime' }
 CPythonShimTestCase >> testSweepDeferredWhileCallInFlight [
 	"While a shim call is in flight (___duringCallDo:), crossing the
@@ -5592,6 +5745,43 @@ CPythonShimTestCase >> testUnittestCaseHasTheNamesCPythonDefinesThere [
 	self assert: (self eval: 'import unittest, unittest.case
 from unittest.case import SkipTest, TestCase, skip, skipIf, skipUnless, expectedFailure
 repr((SkipTest is unittest.SkipTest, TestCase is unittest.TestCase, skip is unittest.skip, skipIf is unittest.skipIf, skipUnless is unittest.skipUnless, expectedFailure is unittest.expectedFailure, hasattr(unittest.case, ''no_such_name'')))') equals: '(True, True, True, True, True, True, False)'
+
+]
+
+{ #category : 'Grail-Tests - User Actions' }
+CPythonShimTestCase >> testUserActionsNestSixtyFourDeep [
+	"GemStone 4.0.0.a8, Grail's floor, lets 64 user actions be in flight at once.  Every
+	call into C is one, and C calling back into Grail, which calls C again, puts a second
+	in flight.  Up to 4.0.0.a5 the VM allowed two (INT_MAX_USER_ACTION; Kermit 52150), so
+	a third -- str() of a numpy dtype, numpy.random, any Python that numpy calls back and
+	that reaches C again -- failed with error 2138, seen as 2758 in the callback.
+
+	Each capi('call_no_args', f) below is one user action, and f, called back from C,
+	makes the next, so nest(n) puts n in flight.  On a kernel without the change, n = 3
+	fails; install.sh refuses such a kernel, and this is what keeps that floor honest.
+
+	The 65th is deliberately not tried.  The VM refuses it cleanly with 2138 on both
+	platforms, but under native code (Linux x86_64, CI) Grail's handling of that refusal
+	runs away -- a Smalltalk stack overflow (2502) in ./grail, and AlmostOutOfMemory that
+	killed the whole shard under SUnit's deeper stack -- where on Darwin arm64 it is a
+	clean RuntimeError.  That is a defect of its own; this test is about the limit."
+
+	| soPath |
+	soPath := importlib grailDir , '/lib/_grail_demo.so'.
+	self assert: (GsFile existsOnServer: soPath)
+		description: 'lib/_grail_demo.so is missing; install.sh builds it (make -C src/c/shim dynmods)'.
+	self assert: (self eval: 'import _grail_demo as d
+def nest(n):
+    if n == 0:
+        return 0
+    return d.capi(''call_no_args'', lambda: nest(n - 1)) + 1
+def depth(n):
+    try:
+        return nest(n)
+    except BaseException as e:
+        return (n, type(e).__name__, str(e))
+repr([depth(n) for n in (1, 3, 64)])')
+		equals: '[1, 3, 64]'
 
 ]
 

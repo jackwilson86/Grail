@@ -114,8 +114,16 @@ AssignAst >> ___emitIRChainOn___: aBuilder [
 			(self isModuleScopeStoreTarget: t)
 				ifTrue: [aBuilder add: (self
 					___emitIRModuleStoreOf___: (aBuilder var: chainLeaf) to: t on: aBuilder)]
-				ifFalse: [aBuilder add: (aBuilder
-					assign: (aBuilder leafFor: t id asSymbol) from: (aBuilder var: chainLeaf))]].
+				ifFalse: [(self isClassBodyRuntimeStoreTarget: t)
+					ifTrue: [
+						"A name a class-body loop, ``try'' or ``with'' binds (plan
+						P3.7): the class's definitional store, the chained
+						branch's printSmalltalkClassBodyRuntimeStoreOn:target:."
+						aBuilder add: (self
+							___emitIRClassBodyRuntimeStoreOf___: t id
+							from: (aBuilder var: chainLeaf) on: aBuilder)]
+					ifFalse: [aBuilder add: (aBuilder
+						assign: (aBuilder leafFor: t id asSymbol) from: (aBuilder var: chainLeaf))]]].
 		(t isKindOf: AttributeAst) ifTrue: [
 			t ___irIsClassChangeTarget___
 				ifTrue: [
@@ -454,7 +462,7 @@ AssignAst >> ___irChainTargetKind___: aTarget locals: localNames [
 		(self isModuleScopeStoreTarget: aTarget) ifTrue: [^ #moduleStore].
 		"A class-body runtime store is a THIRD spelling the chain emit does not
 		have; it keeps refusing rather than silently taking the local branch."
-		(self isClassBodyRuntimeStoreTarget: aTarget) ifTrue: [^ nil].
+		(self isClassBodyRuntimeStoreTarget: aTarget) ifTrue: [^ #classBodyRuntime].
 		(localNames includes: aTarget id asString) ifFalse: [^ nil].
 		^ #local].
 	(aTarget isKindOf: AttributeAst) ifTrue: [
@@ -845,7 +853,7 @@ AssignAst >> printSmalltalkAttributeStoreOn: aStream target: tgt [
 	].
 	((tgt value isKindOf: NameAst)
 		and: [(CallAst isSelfReference: tgt value id)
-		and: [(tgt value ___boundInNestedFunction___: tgt value id) not]]) ifTrue: [
+		and: [(tgt value ___namesNoReceiver___: tgt value id) not]]) ifTrue: [
 		"A slot -- declared in __slots__, or inferred under GRAIL_INFERRED_SLOTS
 		-- is the accessor SEND ``self ___pyattr_x___: (v).'' (see AttributeAst's
 		load branch); the pair compiled on the class writes the slot's position
@@ -1112,7 +1120,7 @@ AssignAst >> printSmalltalkOn: aStream [
 			setter for ``x = self.p = v''."
 			((eachTgt value isKindOf: NameAst)
 				and: [(CallAst isSelfReference: eachTgt value id)
-					and: [(eachTgt value ___boundInNestedFunction___: eachTgt value id) not]])
+					and: [(eachTgt value ___namesNoReceiver___: eachTgt value id) not]])
 				ifTrue: [
 					"A slot (declared __slots__, or inferred under
 					GRAIL_INFERRED_SLOTS): the accessor send; else the instance's

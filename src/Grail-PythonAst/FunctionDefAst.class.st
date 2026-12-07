@@ -163,6 +163,33 @@ FunctionDefAst >> ___boundTargetNames___ [
 ]
 
 { #category : 'Grail-code generation' }
+FunctionDefAst >> ___classBodyCallsFrameMapping___ [
+	"Does the class body this def belongs to call, in its OWN scope, a
+	zero-argument locals() or vars(), or a one-argument eval() or exec() --
+	the calls through which a class body can bind a name no statement names?
+	A call in a method, a lambda or a nested class is another scope's and is
+	not counted; one in a comprehension of the body is (it runs in the body's
+	frame).  See ___readsDecoratorThroughProbe___:."
+
+	| cls |
+	cls := self ___frameScope___.
+	(cls isKindOf: ClassDefAst) ifFalse: [^ false].
+	cls body ifNil: [^ false].
+	cls body ___descendantsDo___: [:n |
+		((n isKindOf: CallAst)
+			and: [(n function isKindOf: NameAst)
+			and: [n keywords isEmpty
+			and: [(((#(#'locals' #'vars') includes: n function id asSymbol)
+					and: [n arguments isEmpty])
+				or: [(#(#'eval' #'exec') includes: n function id asSymbol)
+					and: [n arguments size = 1]])
+			and: [n ___frameScope___ == cls]]]])
+				ifTrue: [^ true]].
+	^ false
+
+]
+
+{ #category : 'Grail-code generation' }
 FunctionDefAst >> ___classBodyNamesAProperty___: aSymbol [
 	"Whether the binding of aSymbol that this def's decorators see -- the last
 	EARLIER top-level binding in the enclosing class body -- is one Grail
@@ -461,8 +488,14 @@ FunctionDefAst >> ___decoratorNameIsUnboundInModule___: aSymbol [
 		and: [CallAst moduleVariableNames includes: sym]) ifTrue: [^ false].
 	(CallAst moduleFunctionNames notNil
 		and: [CallAst moduleFunctionNames includes: sym]) ifTrue: [^ false].
+	"A class attribute binds the name only where the CLASS BODY evaluates the
+	decorator.  A def nested in a method has its decorator evaluated in the
+	method, which cannot see the class namespace: CPython raises NameError
+	there.  Keeping the bare identifier for it compiled ``undefined symbol''
+	and stubbed the whole method (#2232)."
 	(CallAst classAttrNames notNil
-		and: [CallAst classAttrNames includes: sym]) ifTrue: [^ false].
+		and: [(CallAst classAttrNames includes: sym)
+		and: [self ___decoratorRunsInFunctionScope___ not]]) ifTrue: [^ false].
 	(NameAst isResolvableSymbol: sym) ifTrue: [^ false].
 	^ true
 
@@ -574,6 +607,24 @@ FunctionDefAst >> ___decoratorRootName___: deco [
 					ifTrue: [node := node function]
 					ifFalse: [^ nil]]].
 	^ nil
+
+]
+
+{ #category : 'Grail-code generation' }
+FunctionDefAst >> ___decoratorRunsInFunctionScope___ [
+	"Is this def's decorator list evaluated in a FUNCTION's scope -- the def is
+	nested in a def, a method or a lambda's body -- rather than in a class body
+	or at module level?  The nearest enclosing scope decides: a class body
+	reached first means the decorator runs there, and sees its names."
+
+	| node |
+	node := parent.
+	[node notNil] whileTrue: [
+		(node isKindOf: ClassDefAst) ifTrue: [^ false].
+		((node isKindOf: FunctionDefAst) or: [node isKindOf: LambdaAst])
+			ifTrue: [^ true].
+		node := node parent].
+	^ false
 
 ]
 
@@ -691,6 +742,80 @@ FunctionDefAst >> ___emitBoundMethodOf___: aClassName selector: aSelector on: e 
 	e paren: [
 		e send: #'receiver:selector:' env: nil to: [e var: 'BoundMethod']
 			with: {[e var: aClassName]. [e symbol: aSelector]}]
+
+]
+
+{ #category : 'Grail-code generation' }
+FunctionDefAst >> ___emitClassBodyDecoratorProbe___: deco with: e read: readBlock [
+	"A BARE-NAME decorator (the parser records those as Symbols) in a class body
+	that calls locals() or vars() (___readsDecoratorThroughProbe___:), written
+	once against a ClassBuildEmitter for the text class build
+	(printDecoratorReceiverWith:deco:) and the IR-built method-local class
+	helper (___emitIRDecoratorValue___:on:):
+
+	    ((<cls> @env1:___classBodyDynamicRead___: #'deco') @env0:ifNil: [<read>])
+
+	CPython reads the decorator with LOAD_NAME, which asks the class namespace
+	first, so ``locals()['deco'] = staticmethod'' followed by ``@deco'' finds
+	it.  The name has no statement, so every static read of it missed and
+	raised NameError (#2323).  This is the probe NameAst >>
+	___emitClassBodyDynamicReadWith___: writes for every other class-body read
+	in such a body, which an expression decorator (``@ns['deco']'') already
+	took.  readBlock writes the read the decorator had without the probe, and
+	runs with the probe off so it does not write this again."
+
+	^ e paren: [
+		e send: #'ifNil:' env: 0
+			to: [e paren: [
+				e send: #'___classBodyDynamicRead___:' env: 1
+					to: [e var: CallAst ___classBeingCompiledVar___]
+					with: {[e symbol: deco asString]}]]
+			with: {[e block: [
+				CallAst classBodyDynamicLocals: false.
+				readBlock ensure: [CallAst classBodyDynamicLocals: true]]]}]
+
+]
+
+{ #category : 'Grail-code generation' }
+FunctionDefAst >> ___emitClassBodyDecoratorRead___: deco with: e [
+	"The class-body half of a BARE-NAME decorator (the parser records those as
+	Symbols) on a def the class body builds as a VALUE -- a def in a class-body
+	``if'', loop, ``try'' or ``with'' (#2350).  CPython evaluates the decorator
+	in the class body, so the name is looked up in the class namespace first,
+	then the enclosing scopes.  Written once against a ClassBuildEmitter, so
+	the text class build (printDecoratorReceiverWith:deco:) and the IR-built
+	method-local class helper (___emitIRDecoratorValue___:on:) share it.
+
+	A name some statement BEFORE this one binds is read off the class being
+	built, ``(cls ___pyAttrLoad___: #d)'', as plan P3.7 has the IR helper do.
+	A name bound only conditionally -- in this ``if'' itself, say, ahead of the
+	def -- may or may not be in the namespace, which is a runtime fact, so it
+	is read the way NameAst reads every conditional class-body name: the
+	class's dynamic slot, else the module's globals then builtins, NameError on
+	a miss.  Not an enclosing function's local of the same name: a name the
+	class body binds is LOAD_NAME in CPython, which never looks there."
+
+	| clsVar |
+	clsVar := CallAst ___classBeingCompiledVar___.
+	(CallAst classBodyBoundNames notNil
+		and: [CallAst classBodyBoundNames includes: deco asSymbol]) ifTrue: [
+			^ e paren: [
+				e send: #'___pyAttrLoad___:' env: 1 to: [e var: clsVar]
+					with: {[e symbol: deco asString]}]].
+	^ e paren: [
+		e send: #'ifNil:' env: 0
+			to: [e paren: [
+				e send: #'___dynamicClassAttr___:' env: 1 to: [e var: clsVar]
+					with: {[e symbol: deco asString]}]]
+			with: {[e block: [
+				CallAst moduleClassBeingCompiled isNil
+					ifTrue: [self ___printDecoratorNameWith___: e name: deco]
+					ifFalse: [
+						e send: #'___moduleAttrLoad___:' env: 1
+							to: [e paren: [
+								e send: #'___instance___' env: 0
+									to: [e var: CallAst moduleClassBeingCompiled name]]]
+							with: {[e symbol: deco asString]}]]]}]
 
 ]
 
@@ -900,6 +1025,27 @@ FunctionDefAst >> ___emitIRArgCountChecksOn___: aBuilder pos: posLeaf kw: kwLeaf
 ]
 
 { #category : 'Grail-IR Codegen' }
+FunctionDefAst >> ___emitIRClassBodyRuntimeDefOn___: aBuilder [
+	"printSmalltalkClassBodyRuntimeDefOn:'s shape for a def a class-body loop,
+	``try'' or ``with'' binds, in a method-local class helper built through IR
+	(plan P3.7): the def is built as a VALUE into a block temp of its name and
+	stored on the class through the definitional store, with the wrapper a
+	re-classed def takes -- exactly what the class-body ``if'' does, so this
+	hands the def to that emit (ClassDefAst >> emitClassBodyIfDef:on:) through
+	the helper's class build emitter, with the runtime class cleared as the
+	text clears it around the def."
+
+	| saved |
+	saved := CallAst classBodyRuntimeClass.
+	CallAst classBodyRuntimeClass: nil.
+	[self ___enclosingClassDefForRuntimeDef___
+		emitClassBodyIfDef: self on: aBuilder classBuildEmitter]
+		ensure: [CallAst classBodyRuntimeClass: saved].
+	^ self
+
+]
+
+{ #category : 'Grail-IR Codegen' }
 FunctionDefAst >> ___emitIRClosureCellsOn___: aBuilder names: freeNames [
 	"emitClosureCellsOn:'s ``{ (PyCell reader: [x]) ... }'': one cell per free
 	variable, its reader a block over the def-site read of the name -- the
@@ -1037,6 +1183,24 @@ FunctionDefAst >> ___emitIRDecoratorValue___: deco on: aBuilder [
 	expression decorator is emitted as a value."
 
 	(deco isKindOf: Symbol) ifFalse: [^ deco ___emitIRValueOn___: aBuilder].
+	"In a class body that calls locals() or vars(), the class first, as the
+	text asks it (printDecoratorReceiverWith:deco:, #2323)."
+	(aBuilder classBuildEmitter notNil
+		and: [self ___readsDecoratorThroughProbe___: deco]) ifTrue: [
+			^ aBuilder classBuildEmitter valueOf: [
+				self ___emitClassBodyDecoratorProbe___: deco
+					with: aBuilder classBuildEmitter
+					read: [aBuilder classBuildEmitter node:
+						(self ___emitIRDecoratorValue___: deco on: aBuilder)]]].
+	"A bare name the class body binds, decorating a def the class body builds
+	as a value (a def in a class-body ``if'', loop, ``try'' or ``with''): read
+	from the class namespace first -- the text's read
+	(printDecoratorReceiverWith:deco:), one description for both, plan P3.7
+	and #2350."
+	(aBuilder classBuildEmitter notNil
+		and: [self ___readsDecoratorFromClassBody___: deco]) ifTrue: [
+			^ aBuilder classBuildEmitter valueOf: [
+				self ___emitClassBodyDecoratorRead___: deco with: aBuilder classBuildEmitter]].
 	"A late-bound module name (___decoratorNameIsUnboundInModule___:) takes the
 	same module-instance load as a module variable: the text's
 	``(<Mod> ___instance___ ___moduleAttrLoad___: #d)'', NameError on a miss."
@@ -1280,6 +1444,141 @@ FunctionDefAst >> ___emitIRMissingPositionalCheckOn___: aBuilder pos: posLeaf kw
 				aBuilder obj: (paramNames copyFrom: 1 to: nRequired) asArray.
 				aBuilder obj: posonlyCount.
 				aBuilder obj: (self ___qualifiedNameFor___: name) })]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+FunctionDefAst >> ___emitIRModuleDecoratorChain___: decoList index: i on: aBuilder [
+	"printDecoratorChainOn:decorators:index:, send for send: ``(deco
+	___pyCallValue___: { <inner> } kw: nil)'' for the i-th decorator, nearest
+	the def innermost, and at the base the function the def compiled to, read
+	as a BoundMethod from the module instance.  Each decorator expression is
+	evaluated before the ones under it, as the send's receiver is, and each
+	call is stamped at its OWN decorator's node (#1406), after its receiver
+	and argument have been built, since their emits stamp the builder too."
+
+	| node recv inner |
+	i > decoList size ifTrue: [
+		^ aBuilder
+			send: #'___moduleAttrLoad___:'
+			to: (aBuilder
+				send: #'___instance___'
+				to: (aBuilder globalNamed: CallAst moduleClassBeingCompiled name asSymbol)
+				with: { } env: 0)
+			with: { aBuilder obj: name asSymbol } env: 1].
+	node := (self ___decoratorNodeFor___: decoList index: i) ifNil: [self].
+	aBuilder atNode: node.
+	recv := self ___emitIRDecoratorValue___: (decoList at: i) on: aBuilder.
+	inner := self ___emitIRModuleDecoratorChain___: decoList index: i + 1 on: aBuilder.
+	aBuilder atNode: node.
+	^ aBuilder
+		send: #'___pyCallValue___:kw:'
+		to: recv
+		with: { aBuilder arrayOf: { inner }. aBuilder nilLit }
+		env: 1
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+FunctionDefAst >> ___emitIRModuleDefaultsOn___: aBuilder [
+	"___emitModuleDefaultsBlockOn___:, send for send:
+
+	    self ___setFunctionDefaults___: 'f' keys: #( #( posKey ... ) #( 'k' kwKey ... ) )
+	        block: [{ { posDefault ... } . { 'k'. kwDefault ... } }]
+
+	each default the module-keyed memo read (___irDefTimeDefault___:node:on:,
+	the IR method's own binding of it), keyed by the transport name for a
+	positional parameter and the Python name for a keyword-only one, as the
+	text keys them.  The keys go in as ONE invariant literal, as the text's
+	literal array is."
+
+	| pos kw keys blk |
+	pos := self ___defaultedPositionalParams___.
+	kw := self ___defaultedKeywordOnlyParams___.
+	(pos isEmpty and: [kw isEmpty]) ifTrue: [^ self].
+	keys := {
+		(pos collect: [:pair |
+			(self ___moduleDefaultKeyFor___: (self transportParamName: (pair at: 1))) asSymbol])
+				asArray immediateInvariant.
+		(kw inject: OrderedCollection new into: [:acc :pair |
+			acc add: (pair at: 1) asString copy immediateInvariant;
+				add: (self ___moduleDefaultKeyFor___: (pair at: 1)) asSymbol.
+			acc]) asArray immediateInvariant } immediateInvariant.
+	blk := aBuilder inBlockDo: [
+		| posVals kwVals |
+		posVals := pos collect: [:pair |
+			self ___irDefTimeDefault___: (self transportParamName: (pair at: 1))
+				node: (pair at: 2) on: aBuilder].
+		kwVals := OrderedCollection new.
+		kw do: [:pair |
+			kwVals add: (aBuilder obj: (pair at: 1) asString).
+			kwVals add: (self ___irDefTimeDefault___: (pair at: 1) node: (pair at: 2) on: aBuilder)].
+		aBuilder add: (aBuilder arrayOf: {
+			aBuilder arrayOf: posVals asArray.
+			aBuilder arrayOf: kwVals asArray })].
+	aBuilder atNode: self.
+	aBuilder add: (aBuilder
+		send: #'___setFunctionDefaults___:keys:block:'
+		to: aBuilder selfNode
+		with: { aBuilder obj: name asString. aBuilder obj: keys. blk }
+		env: 0)
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+FunctionDefAst >> ___emitIRModuleDefStatementOn___: aBuilder [
+	"A top-level def's STATEMENT, built through IR at module scope (plan P4.3a):
+	printSmalltalkOn:'s module-level branch, send for send.  The function itself
+	is the module class's method, compiled before the body runs (importlib's
+	topLevelDefs pass); what the statement does is record what that method
+	cannot carry -- the PEP 649 annotate function, the inspect.signature spec,
+	the default values -- clear a slot an earlier statement stored over the
+	name, and apply the decorators, storing their result in the slot.
+
+	The statement also BINDS the name (#2166): the body's first act marked it
+	unbound, and the statement removes that marker -- or clears the slot, when
+	it has to anyway -- as on the text arm."
+
+	| decos |
+	self hasAnnotations ifTrue: [
+		| blk |
+		blk := self ___emitIRAnnotateBlockOn___: aBuilder.
+		aBuilder atNode: self.
+		aBuilder add: (aBuilder
+			send: #'___setFunctionAnnotations___:annotate:'
+			to: aBuilder selfNode
+			with: { aBuilder obj: name asString. blk }
+			env: 0)].
+	self hasSignatureSpec ifTrue: [
+		| spec |
+		spec := self ___emitIRSignatureSpecOn___: aBuilder.
+		aBuilder atNode: self.
+		aBuilder add: (aBuilder
+			send: #'___setFunctionSignature___:spec:'
+			to: aBuilder selfNode
+			with: { aBuilder obj: name asString. spec }
+			env: 0)].
+	self ___emitIRModuleDefaultsOn___: aBuilder.
+	decos := self applicableModuleDecorators.
+	"The clear, or else the binding itself: the statement removes the marker
+	that kept the name unbound until now (#2166, module >> ___bindModuleDef___:)."
+	aBuilder atNode: self.
+	aBuilder add: (aBuilder
+		send: ((decos notEmpty or: [self ___rebindsAnEarlierModuleBinding___])
+			ifTrue: [#'removeDynamicInstVar:']
+			ifFalse: [#'___bindModuleDef___:'])
+		to: aBuilder selfNode
+		with: { aBuilder obj: name asSymbol }
+		env: 0).
+	decos isEmpty ifTrue: [^ self].
+	[:chain |
+		aBuilder atNode: self.
+		aBuilder add: (aBuilder
+			send: #'dynamicInstVarAt:put:'
+			to: aBuilder selfNode
+			with: { aBuilder obj: name asSymbol. chain }
+			env: 0)]
+		value: (self ___emitIRModuleDecoratorChain___: decos index: 1 on: aBuilder)
 
 ]
 
@@ -1704,22 +2003,27 @@ FunctionDefAst >> ___emitIRNestedKwargBindingOn___: aBuilder kw: kwLeaf [
 { #category : 'Grail-IR Codegen' }
 FunctionDefAst >> ___emitIRNestedPyCodeOn___: aBuilder [
 	"The def-site ``___pyCode___:'' argument of the closure form: ``((PyCode
-	name:filename:firstlineno:argcount:posonlyargcount:kwonlyargcount:)
+	name:qualname:filename:firstlineno:argcount:posonlyargcount:kwonlyargcount:)
 	___setFlags___: n) [___setFreevars___: #(...)]'' -- printSmalltalkOn:'s
-	cascade, which unlike emitPyCodeExprOn:qualname:nested: carries no qualname
-	field.  CO_NESTED is set (nested: true).  The setters after the
+	cascade.  CO_NESTED is set (nested: true).  The setters after the
 	constructor are ___emitIRCodeExtrasOn___:code:nested:, shared with the
-	generator code thunk."
+	generator code thunk.
+
+	co_qualname is the def's qualified name, the same string as the
+	``___pyQualname___:'' stamp beside it (``f.<locals>.g''): it was the bare
+	name, so ``g.__code__.co_qualname'' and a nested generator's
+	``gi_code.co_qualname'' read 'g' (#2329)."
 
 	| poCount regCount kwoCount code |
 	poCount := (args posonlyargs ifNil: [#()]) size.
 	regCount := (args args ifNil: [#()]) size.
 	kwoCount := (args kwonlyargs ifNil: [#()]) size.
 	code := aBuilder
-		send: #'name:filename:firstlineno:argcount:posonlyargcount:kwonlyargcount:'
+		send: #'name:qualname:filename:firstlineno:argcount:posonlyargcount:kwonlyargcount:'
 		to: (aBuilder globalNamed: #PyCode)
 		with: {
 			aBuilder obj: name asString.
+			aBuilder obj: (self ___qualifiedNameFor___: name) asString.
 			aBuilder obj: self ___irFileName___ asString.
 			aBuilder obj: self beginLine.
 			aBuilder obj: poCount + regCount.
@@ -1784,25 +2088,13 @@ FunctionDefAst >> ___emitIRPositionalBindingOn___: aBuilder pos: posLeaf kw: kwL
 ]
 
 { #category : 'Grail-IR Codegen' }
-FunctionDefAst >> ___emitIRPreEvaluatedDecoratedStatementOn___: aBuilder [
-	"___printWithPreEvaluatedDecoratorsOn___:'s shape, for a nested def whose
-	decorator READS THE DEF'S OWN NAME (``@g.register def g'', ``@lambda f:
-	null(f) def f'' in test_grammar test_funcdef): every decorator expression
-	is evaluated FIRST, into the argument of a one-argument block, and only
-	then is the function made, bound and decorated --
+FunctionDefAst >> ___emitIRPreEvaluatedDecoratedOn___: aBuilder leaf: leaf [
+	"___emitIRPreEvaluatedDecoratedStatementOn___:'s emit, binding leaf: the
+	def's own local, or (plan P3.7) the value-block temp a class-body ``if'',
+	loop, ``try'' or ``with'' builds the def into
+	(ClassBuildIREmitter >> ___valueDef___:)."
 
-	    [:___grailPreDeco___ |
-	        g := <the function>.
-	        g := ((___grailPreDeco___ at: 1) value: { g } value: nil) ...
-	    ] value: { <decorator 1>. ... }
-
-	so ``g.register'' reads the binding as it stood before the def (an unbound
-	local raises, as CPython's UnboundLocalError) rather than the new plain
-	function.  The application chain is ___emitIRDecoratorApply___:'s, over the
-	block argument instead of an array built after the bind."
-
-	| leaf applicable blk vals |
-	leaf := aBuilder leafFor: self ___mangledName___ asSymbol.
+	| applicable blk vals |
 	applicable := self ___applicableLocalDecorators___.
 	aBuilder atNode: self.
 	blk := aBuilder blockWithArg: #'___grailPreDeco___' do: [:fl |
@@ -1820,6 +2112,29 @@ FunctionDefAst >> ___emitIRPreEvaluatedDecoratedStatementOn___: aBuilder [
 	aBuilder add: (aBuilder
 		send: #'value:' to: blk with: { aBuilder arrayOf: vals asArray } env: 0).
 	^ self
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+FunctionDefAst >> ___emitIRPreEvaluatedDecoratedStatementOn___: aBuilder [
+	"___printWithPreEvaluatedDecoratorsOn___:'s shape, for a nested def whose
+	decorator READS THE DEF'S OWN NAME (``@g.register def g'', ``@lambda f:
+	null(f) def f'' in test_grammar test_funcdef): every decorator expression
+	is evaluated FIRST, into the argument of a one-argument block, and only
+	then is the function made, bound and decorated --
+
+	    [:___grailPreDeco___ |
+	        g := <the function>.
+	        g := ((___grailPreDeco___ at: 1) value: { g } value: nil) ...
+	    ] value: { <decorator 1>. ... }
+
+	so ``g.register'' reads the binding as it stood before the def (an unbound
+	local raises, as CPython's UnboundLocalError) rather than the new plain
+	function.  The application chain is ___emitIRDecoratorApply___:'s, over the
+	block argument instead of an array built after the bind."
+
+	^ self ___emitIRPreEvaluatedDecoratedOn___: aBuilder
+		leaf: (aBuilder leafFor: self ___mangledName___ asSymbol)
 
 ]
 
@@ -1961,6 +2276,15 @@ FunctionDefAst >> ___emitIRStatementOn___: aBuilder [
 	the one-statement ordered form for a chain."
 
 	| leaf fn |
+	"A def a class-body loop, ``try'' or ``with'' binds (plan P3.7): built as
+	the class-body ``if'' builds one, and stored on the class."
+	self ___inClassBodyRuntimeScope___
+		ifTrue: [^ self ___emitIRClassBodyRuntimeDefOn___: aBuilder].
+	"A TOP-LEVEL def, as a statement of the module body's IR helper (plan
+	P4.3a): its function is the module class's method, and the statement
+	records the rest -- printSmalltalkOn:'s module-level branch."
+	(CallAst moduleClassBeingCompiled notNil and: [self isModuleLevelDef])
+		ifTrue: [^ self ___emitIRModuleDefStatementOn___: aBuilder].
 	"A decorator that reads the def's own name is evaluated before the def
 	exists -- the text's pre-evaluated wrapper (nestedDef:decoratorReadsOwnName
 	is retired)."
@@ -2487,6 +2811,18 @@ FunctionDefAst >> ___emitUnboundMethodOf___: aClassBlock selector: aSelector on:
 
 ]
 
+{ #category : 'Grail-IR Codegen' }
+FunctionDefAst >> ___enclosingClassDefForRuntimeDef___ [
+	"The class whose body holds the loop, ``try'' or ``with'' this def is in
+	(___inClassBodyRuntimeScope___ answered true, so there is one)."
+
+	| node |
+	node := parent.
+	[node isKindOf: ClassDefAst] whileFalse: [node := node parent].
+	^ node
+
+]
+
 { #category : 'Grail-code generation' }
 FunctionDefAst >> ___enclosingDefDeclares___: funcAst named: aSymbol [
 	"True iff funcAst (a FunctionDef/Lambda) declares aSymbol as a
@@ -2528,6 +2864,15 @@ FunctionDefAst >> ___enclosingFunctionBinds___: aSymbol [
 			(self ___functionBindsPythonLocal___: node named: aSymbol) ifTrue: [^ true]].
 		node := node parent].
 	^ false
+
+]
+
+{ #category : 'Grail-scoping' }
+FunctionDefAst >> ___functionBodyHolds___: aNode [
+	"See AbstractNode >> ___functionBodyHolds___:.  A def's scope is its
+	body; its decorators, defaults and annotations are the enclosing scope's."
+
+	^ self ___bodyHolds___: aNode
 
 ]
 
@@ -2917,6 +3262,29 @@ FunctionDefAst >> ___irChildLocals___: localSet [
 	nested scope (cut 64), as a comprehension's are against its own."
 
 	^ self ___irNestedLocals___: localSet
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+FunctionDefAst >> ___irClassBodyRuntimeDefReason___: localNames [
+	"___irNestedDefReason___: for a def a class-body loop, ``try'' or ``with''
+	binds: the value def ___emitIRClassBodyRuntimeDefOn___: builds, judged as
+	ClassBuildIREmitter >> ___valueDef___: judges it -- with the runtime class
+	cleared, as the value def's emit clears it, and the def's own name a local
+	(its value block's temp).  Asked only while a method-local class helper
+	is built through IR: the class walk sets the runtime class, and only the
+	IR helper asks IR eligibility inside it."
+
+	| saved savedNode locals |
+	locals := localNames copy.
+	locals add: self ___mangledName___ asString; add: name asString.
+	saved := CallAst classBodyRuntimeClass.
+	savedNode := CallAst classBodyValueDefNode.
+	CallAst classBodyRuntimeClass: nil.
+	CallAst classBodyValueDefNode: self.
+	^ [self ___irNestedDefReason___: locals] ensure: [
+		CallAst classBodyRuntimeClass: saved.
+		CallAst classBodyValueDefNode: savedNode]
 
 ]
 
@@ -3696,7 +4064,7 @@ FunctionDefAst >> ___irMethodLocalClassMethodReason___ [
 	nil when it may (cut 79).
 
 	The one shape admitted is a method of a METHOD-LOCAL class -- a ``class''
-	statement inside a def, which cut 76 carries as a compiled-text helper.  Its
+	statement inside a def, which cut 76 carries as a helper method.  Its
 	method bodies are the SAME shape as a module-level class's: read off the text
 	path, the only differences are the qualname prefix in the argument-error
 	literals (``f.<locals>.C.get'' for ``C.get''), a captured enclosing local read
@@ -3916,6 +4284,33 @@ FunctionDefAst >> ___irMethodModeTailReason___ [
 ]
 
 { #category : 'Grail-IR Codegen' }
+FunctionDefAst >> ___irModuleDefStatementReason___ [
+	"Why this TOP-LEVEL def's statement cannot be built through IR at module
+	scope (___emitIRModuleDefStatementOn___:), as a census Symbol, or nil when
+	it can.  The statement evaluates only the def's HEADER -- its decorators,
+	and the annotation and default expressions it wraps in blocks -- in the
+	module's scope, which has no locals; its body is the module class's
+	method, judged by its own seam.  Asked in the module body's emit context
+	(ModuleBodySeam class >> irRefusalOf:).  Guarded: eligibility never
+	raises."
+
+	^ [
+		(decorator_list ifNil: [#()]) do: [:d |
+			(self ___irNestedDecoratorRefusal___: d locals: Set new)
+				ifNotNil: [:r | ^ ('moduleDef:' , (r asString copyReplaceAll: 'nestedDef:' with: '')) asSymbol]].
+		(self ___defaultedPositionalParams___ , self ___defaultedKeywordOnlyParams___) do: [:pair |
+			((pair at: 2) ___irEligibleValueLocals___: Set new)
+				ifFalse: [^ #'moduleDef:defaultExpr']].
+		(self hasAnnotations and: [(self ___irAnnotationsEligible___: Set new) not])
+			ifTrue: [^ #'moduleDef:annotationExpr'].
+		nil]
+		on: Error do: [:ex |
+			(ex isKindOf: AlmostOutOfStackError) ifTrue: [ex pass].
+			ex return: #'invariant:moduleDef-probeRaised']
+
+]
+
+{ #category : 'Grail-IR Codegen' }
 FunctionDefAst >> ___irNestedBodyBareSuperCall___: node [
 	"Does a ZERO-ARGUMENT ``super()'' call occur anywhere under node, nested
 	scopes included?
@@ -4069,13 +4464,20 @@ FunctionDefAst >> ___irNestedDefReasonUnguarded___: localNames [
 	whose name lands at module scope, and a class-body runtime scope."
 
 	| own bodyLocals nestedLocals seed |
-	self ___inClassBodyRuntimeScope___ ifTrue: [^ #'nestedDef:classBodyRuntime'].
+	"A def a class-body loop, ``try'' or ``with'' binds is judged as the value
+	def it is built as (plan P3.7, ___emitIRClassBodyRuntimeDefOn___:)."
+	self ___inClassBodyRuntimeScope___
+		ifTrue: [^ self ___irClassBodyRuntimeDefReason___: localNames].
 	"A def a method-local class body builds as a VALUE (plan P3.5,
-	ClassBuildIREmitter >> statementNode:) keeps the InstanceFunctionDefAst
-	marker the parser gives every plain def in a class body; the text's
-	closure form emits it as any def, and so does this one."
+	ClassBuildIREmitter >> statementNode:) keeps the marker class the parser
+	gives a def in a class body -- InstanceFunctionDefAst, or, re-classed for
+	its decorator, StaticFunctionDefAst / ClassFunctionDefAst (plan P3.7),
+	whose wrapper the walk applies around the value; the text's closure form
+	emits it as any def, and so does this one."
 	((self class == FunctionDefAst or: [self class == AsyncFunctionDefAst])
-		or: [self class == InstanceFunctionDefAst and: [CallAst classBodyValueDefNode == self]])
+		or: [CallAst classBodyValueDefNode == self
+			and: [(self class == InstanceFunctionDefAst)
+			or: [(self class == StaticFunctionDefAst) or: [self class == ClassFunctionDefAst]]]])
 			ifFalse: [^ #'nestedDef:reclassed'].
 	"A nested def whose NAME lands at module scope -- ``global f; def f(): ...''
 	-- no longer refuses outright (this cut).  The def STATEMENT stores the
@@ -4098,9 +4500,17 @@ FunctionDefAst >> ___irNestedDefReasonUnguarded___: localNames [
 	``global f'' said so, which is what makes ``localNames includes:'' false
 	here.  Measured: dropping the moduleScopeTarget refusal alone moved all
 	three sites to this row and gained nothing -- a +0 net that only the
-	row-by-row diff shows, and the reason this guard is part of the same cut."
-	((localNames includes: name asString) or: [self isModuleScopeNestedDefTarget])
-		ifFalse: [^ #'nestedDef:nameNotLocal'].
+	row-by-row diff shows, and the reason this guard is part of the same cut.
+
+	The name a def BINDS is its private-name MANGLED one (___mangledName___),
+	which is the leaf its statement stores to: the def a PEP 695 scope makes
+	for ``def __m[T](self)'' in class C binds ``_C__m'', a local of that
+	scope, while ``name'' is ``__m''.  Checking the unmangled name refused it
+	only after its class had been judged buildable, so the build raised."
+	((localNames includes: name asString)
+		or: [(localNames includes: self ___mangledName___ asString)
+		or: [self isModuleScopeNestedDefTarget]])
+			ifFalse: [^ #'nestedDef:nameNotLocal'].
 	"PEP 695 type parameters on a NESTED def no longer refuse (this cut): the
 	closure form is an ExecBlock and CAN carry them, so the emit adds the
 	text's own cascade -- ``___pyTypeParams___: #('T' )'' -- beside the
@@ -4730,6 +5140,36 @@ FunctionDefAst >> ___isBuiltinPropertyDef___ [
 
 ]
 
+{ #category : 'Grail-Module Method Compilation' }
+FunctionDefAst >> ___isEarlierModuleDefOfItsName___ [
+	"Is this def directly in a module body, with a LATER def of the same name
+	directly in that body?  Such a def is not the module class's method
+	(isModuleLevelDef, importlib's topLevelDefs), #2166.
+
+	The answer for every def of the body is computed once per body and kept
+	in the session compile context (CallAst class >> ___compileContext___):
+	isModuleLevelDef is asked for every sibling of every def, through
+	___rebindsAnEarlierModuleBinding___, so a scan per question would be cubic
+	in the size of the body."
+
+	| ctx entry block set last |
+	block := parent.
+	(block isKindOf: BlockAst) ifFalse: [^ false].
+	ctx := CallAst ___compileContext___.
+	entry := ctx at: #'earlierModuleDefs' otherwise: nil.
+	(entry notNil and: [(entry at: 1) == block]) ifFalse: [
+		set := IdentitySet new.
+		last := Dictionary new.
+		(block body ifNil: [#()]) do: [:stmt |
+			(stmt isKindOf: FunctionDefAst) ifTrue: [
+				(last at: stmt name asString ifAbsent: [nil]) ifNotNil: [:prev | set add: prev].
+				last at: stmt name asString put: stmt]].
+		entry := { block. set }.
+		ctx at: #'earlierModuleDefs' put: entry].
+	^ (entry at: 2) includes: self
+
+]
+
 { #category : 'Grail-code generation' }
 FunctionDefAst >> ___isForeignAccessorDecorator___: deco [
 	"``@x.setter'' / ``@x.getter'' / ``@x.deleter'' where ``x'' is NOT a
@@ -5312,6 +5752,53 @@ FunctionDefAst >> ___reachableStatements___: stmts [
 ]
 
 { #category : 'Grail-code generation' }
+FunctionDefAst >> ___readsDecoratorFromClassBody___: deco [
+	"Is deco a bare-name decorator of this def that the class body binds,
+	while the class body builds this def as a value (CallAst
+	classBodyValueDefNode)?  Then it is read by ___emitClassBodyDecoratorRead___:with:
+	(#2350).  A name the body binds nowhere is an enclosing-scope read, as
+	before."
+
+	(deco isKindOf: Symbol) ifFalse: [^ false].
+	CallAst classBodyValueDefNode == self ifFalse: [^ false].
+	CallAst classBeingCompiled isNil ifTrue: [^ false].
+	(CallAst classBodyBoundNames notNil
+		and: [CallAst classBodyBoundNames includes: deco asSymbol]) ifTrue: [^ true].
+	^ CallAst classBodyConditionalNames notNil
+		and: [CallAst classBodyConditionalNames includes: deco asSymbol]
+
+]
+
+{ #category : 'Grail-code generation' }
+FunctionDefAst >> ___readsDecoratorThroughProbe___: deco [
+	"Is deco a bare-name decorator read in a class body that can bind a name
+	behind codegen's back (CallAst classBodyDynamicLocals: it calls locals() or
+	vars())?  Then a write through that mapping may be what binds it, and the
+	read asks the class first: ___emitClassBodyDecoratorProbe___:with:read:.
+
+	Only for a def OF the class body: a method the class build decorates (the
+	decorator scope is announced and no def is being built as a value), or the
+	def the body builds as a value (a def in a class-body ``if'', loop, ``try''
+	or ``with'').  A def nested in the latter's body is a function scope, whose
+	decorator never sees the class namespace.
+
+	And only when the class body ITSELF calls locals(), vars() or a bare eval()
+	or exec() (___classBodyCallsFrameMapping___).  classBodyDynamicLocals is
+	also set for a body only one of whose methods mentions them, which cannot
+	bind a class-body name; probing there would change the code of every
+	decorated method of such a class for nothing."
+
+	(deco isKindOf: Symbol) ifFalse: [^ false].
+	CallAst classBodyDynamicLocals ifFalse: [^ false].
+	CallAst ___classBeingCompiledVar___ isNil ifTrue: [^ false].
+	(CallAst classBodyValueDefNode == self
+		or: [CallAst classBodyValueDefNode isNil
+			and: [CallAst classBodyDecoratorScope notNil]]) ifFalse: [^ false].
+	^ self ___classBodyCallsFrameMapping___
+
+]
+
+{ #category : 'Grail-code generation' }
 FunctionDefAst >> ___readsEarlierBindingOf___: aSymbol [
 	"Whether one of this def's decorators is rooted at aSymbol --
 	``@foo.setter'' over a non-property ``foo'', ``@foo.classlevel'' -- and so
@@ -5458,6 +5945,27 @@ FunctionDefAst >> ___stmtEndsWithInlineReturn___: stmt [
 	orelse isEmpty ifTrue: [^ false].
 	lastStmt := orelse last.
 	^ self ___stmtEndsWithInlineReturn___: lastStmt
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+FunctionDefAst >> ___valueDefHeaderContains___: aNode [
+	"Is aNode in this def's decorators or parameter defaults -- the parts the
+	enclosing scope evaluates -- rather than its body or annotations?  Asked
+	of a def a class body builds as a value (CallAst classBodyValueDefNode),
+	whose header reads the class namespace (NameAst >> ___emitIRValueOn___:,
+	plan P3.7)."
+
+	| header node |
+	header := IdentitySet new.
+	(decorator_list ifNil: [#()]) do: [:d | (d isKindOf: AbstractNode) ifTrue: [header add: d]].
+	(self ___defaultedPositionalParams___ asArray , self ___defaultedKeywordOnlyParams___ asArray)
+		do: [:pair | (pair at: 2) ifNotNil: [:dflt | header add: dflt]].
+	node := aNode.
+	[node notNil and: [node ~~ self]] whileTrue: [
+		(header includes: node) ifTrue: [^ true].
+		node := node parent].
+	^ false
 
 ]
 
@@ -8123,7 +8631,15 @@ FunctionDefAst >> isModuleLevelDef [
 	parent ifNil: [^false].
 	(parent isKindOf: BlockAst) ifFalse: [^false].
 	parent parent ifNil: [^false].
-	^ parent parent isKindOf: ModuleAst
+	(parent parent isKindOf: ModuleAst) ifFalse: [^ false].
+	"NOT a def a later top-level def of the same name replaces (#2166).  The
+	module class has one method per name, and it is the LAST def's; an
+	earlier one is built as a def in a module-level ``if'' is -- a closure
+	stored in the slot when its statement runs (isModuleScopeNestedDefTarget)
+	-- so code between the two sees the first, and ``@overload'' is handed
+	its stub.  Only in a module class's compile, where the method exists."
+	CallAst moduleClassBeingCompiled isNil ifTrue: [^ true].
+	^ (self ___isEarlierModuleDefOfItsName___) not
 
 ]
 
@@ -8873,6 +9389,11 @@ FunctionDefAst >> printDecoratorReceiverWith: e deco: deco [
 	(self ___preEvaluatedDecoratorIndexOf___: deco) ifNotNil: [:i |
 		^ e paren: [e send: #'at:' env: 0 to: [e var: '___grailPreDeco___'] with: {[e integer: i]}]].
 
+	"In a class body that calls locals() or vars(), a bare name may be bound
+	only through that mapping, so the class is asked first (#2323)."
+	(self ___readsDecoratorThroughProbe___: deco) ifTrue: [
+		^ self ___emitClassBodyDecoratorProbe___: deco with: e
+			read: [self printDecoratorReceiverWith: e deco: deco]].
 	(deco isKindOf: Symbol) ifTrue: [
 		"A CLASS-BODY name used as the decorator itself -- ``@_deco'' naming a
 		sibling def, or a callable assigned in the class body.  Checked BEFORE
@@ -8891,6 +9412,12 @@ FunctionDefAst >> printDecoratorReceiverWith: e deco: deco [
 				^ e paren: [
 					e send: #'___pyAttrLoad___:' env: 1 to: [e var: CallAst classBodyDecoratorScope key]
 						with: {[e symbol: deco asString]}]].
+		"The same for a def the class body builds as a VALUE (a def in a
+		class-body ``if'', loop, ``try'' or ``with''), which no decorator scope
+		covers: the name went to the module scope below, and was a NameError,
+		or the module global it shadows (#2350)."
+		(self ___readsDecoratorFromClassBody___: deco) ifTrue: [
+			^ self ___emitClassBodyDecoratorRead___: deco with: e].
 		(self ___decoratorNameIsModuleGlobal___: deco)
 			ifTrue: [
 				e paren: [
@@ -9590,12 +10117,23 @@ FunctionDefAst >> printSmalltalkOn: aStream [
 		body had replaced, and every generic subscript raised KeyError.  An
 		undecorated def keeps the narrower rule: clearing for every one was
 		tried and reverted (___rebindsAnEarlierModuleBinding___)."
-		(self applicableModuleDecorators notEmpty or: [self ___rebindsAnEarlierModuleBinding___]) ifTrue: [
-			aStream
-				lf;
-				nextPutAll: 'self @env0:removeDynamicInstVar: #''';
-				nextPutAll: name;
-				nextPutAll: '''.'].
+		(self applicableModuleDecorators notEmpty or: [self ___rebindsAnEarlierModuleBinding___])
+			ifTrue: [
+				aStream
+					lf;
+					nextPutAll: 'self @env0:removeDynamicInstVar: #''';
+					nextPutAll: name;
+					nextPutAll: '''.']
+			ifFalse: [
+				"Otherwise the statement BINDS the name (#2166): the body's first
+				act marked it unbound (ModuleAst >> ___emitUnboundDefMarksOn___:),
+				and this removes that marker and nothing else
+				(module >> ___bindModuleDef___:).  The clear above removes it too."
+				aStream
+					lf;
+					nextPutAll: 'self @env0:___bindModuleDef___: #''';
+					nextPutAll: name;
+					nextPutAll: '''.'].
 		moduleDecorators := self applicableModuleDecorators.
 		moduleDecorators isEmpty ifTrue: [^self].
 		self printModuleDecoratorsOn: aStream decorators: moduleDecorators.
@@ -9981,8 +10519,11 @@ FunctionDefAst >> printSmalltalkOn: aStream [
 		aStream
 			nextPutAll: '; @env0:___pyCode___: '.
 		self emitCodeExtrasOpenOn: aStream nested: true.
+		"co_qualname as well as co_name: the qualified name the stamp above
+		gives __qualname__, not the bare name it used to be (#2329)."
 		aStream
 			nextPutAll: '(PyCode @env0:name: '''; nextPutAll: name;
+			nextPutAll: ''' qualname: '''; nextPutAll: (self ___qualifiedNameFor___: name);
 			nextPutAll: ''' filename: '.
 		self emitSourceFilenameLiteralOn: aStream.
 		aStream
@@ -10087,7 +10628,17 @@ FunctionDefAst >> printSmalltalkOn: aStream [
 						instance's dynamic-instVar storage — bare emit would
 						compile-fail with ``undefined symbol''.  Route via
 						``___moduleAttrLoad___:'' so top-level defs lazy-wrap
-						as BoundMethods (the typical decorator case)."
+						as BoundMethods (the typical decorator case).
+
+						A name the class body binds, on a def the class body
+						builds as a value, is read from the class namespace
+						first (#2350): printDecoratorReceiverOn:deco:, which a
+						chain of decorators (emitOrderedLocalDecoratorsOn:)
+						already reaches."
+						((self ___readsDecoratorFromClassBody___: deco)
+							or: [self ___readsDecoratorThroughProbe___: deco])
+							ifTrue: [self printDecoratorReceiverOn: aStream deco: deco]
+							ifFalse: [
 						(self ___decoratorNameIsModuleGlobal___: deco)
 							ifTrue: [
 								aStream
@@ -10097,7 +10648,7 @@ FunctionDefAst >> printSmalltalkOn: aStream [
 									nextPutAll: deco asString;
 									nextPutAll: ''')'
 							]
-							ifFalse: [self ___printDecoratorNameOn___: aStream name: deco]
+							ifFalse: [self ___printDecoratorNameOn___: aStream name: deco]]
 					]
 					ifFalse: [deco printSmalltalkWithParenthesisOn: aStream]].
 				"Phase A: when the target is module-scope, the value-block

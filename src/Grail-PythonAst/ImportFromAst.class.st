@@ -51,6 +51,119 @@ ImportFromAst >> ___boundTargetNames___ [
 ]
 
 { #category : 'Grail-IR Codegen' }
+ImportFromAst >> ___emitIRImportOf___: aFromlistString on: aBuilder [
+	"``(builtins instance) ___import__: { 'abs.name'. nil. nil. { aFromlistString }.
+	0 } kw: nil'', the send every from-import binding starts from."
+
+	^ aBuilder
+		send: #'___import__:kw:' to: (self ___emitIRBuiltinsInstanceOn___: aBuilder)
+		with: { aBuilder arrayOf: {
+				aBuilder obj: self resolvedModuleName asString.
+				aBuilder nilLit.
+				aBuilder nilLit.
+				aBuilder arrayOf: { aBuilder obj: aFromlistString }.
+				aBuilder obj: 0 }.
+			aBuilder nilLit }
+		env: 1
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ImportFromAst >> ___emitIRImportValueFor___: alias on: aBuilder [
+	"The value ONE alias binds, valueSourceFor:'s two shapes.  The imported
+	name is the one-element fromlist so the importer answers the LEAF module:
+	  ((builtins instance) ___import__: { 'abs.name'. nil. nil. { 'attr' }. 0 } kw: nil)
+	      @env1:___importFrom___: #attr
+	or, when the module class is known at compile time and ``attr'' is one of
+	its env-1 fast-path methods (a callable on a converted module), the
+	BoundMethod wrap the text emits instead of the attribute load.  Shared by
+	the statement emit and a class-body import's attribute value
+	(RawSmalltalkAst >> ___emitIRValueOn___:, plan P3.7)."
+
+	| absoluteName moduleClass attrName imported |
+	absoluteName := self resolvedModuleName.
+	moduleClass := module isNil
+		ifTrue: [nil]
+		ifFalse: [CallAst resolveModuleClassForName: module asSymbol].
+	attrName := alias name asString.
+	aBuilder atNode: self.
+	imported := aBuilder
+		send: #'___import__:kw:' to: (self ___emitIRBuiltinsInstanceOn___: aBuilder)
+		with: { aBuilder arrayOf: {
+				aBuilder obj: absoluteName asString.
+				aBuilder nilLit.
+				aBuilder nilLit.
+				aBuilder arrayOf: { aBuilder obj: attrName }.
+				aBuilder obj: 0 }.
+			aBuilder nilLit }
+		env: 1.
+	^ (moduleClass notNil
+		and: [NameAst isFastPathBuiltinName: attrName asSymbol on: moduleClass])
+			ifTrue: [aBuilder
+				send: #receiver:selector: to: (aBuilder globalNamed: #BoundMethod)
+				with: { imported. aBuilder obj: attrName asSymbol } env: 1]
+			ifFalse: [aBuilder
+				send: #'___importFrom___:' to: imported
+				with: { aBuilder obj: attrName asSymbol } env: 1]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ImportFromAst >> ___emitIRStarImportOn___: aBuilder [
+	"printSmalltalkOn:'s STAR IMPORT at module scope (P4.2), send for send.
+	Each name the parser expanded it to is bound from M's namespace --
+	``___pyAttrLoad___:'' for a name M's __all__ lists, ``___importFromStar___:''
+	for a GUESSED one, which answers a marker rather than raising when M lacks
+	it, and the binding is then skipped (#1416) -- or the BoundMethod of a
+	converted module's fast-path callable, as valueSourceFor: spells all three.
+	Then the runtime merge copies whatever the expansion missed:
+	``self ___mergePublicAttrsFrom___: (<import with fromlist ('*',)>)''."
+
+	| moduleClass guessed |
+	moduleClass := module isNil
+		ifTrue: [nil]
+		ifFalse: [CallAst resolveModuleClassForName: module asSymbol].
+	guessed := self ___starNameMayBeAbsent___.
+	names do: [:alias |
+		| attrName imported v |
+		attrName := alias name asString.
+		aBuilder atNode: self.
+		imported := self ___emitIRImportOf___: attrName on: aBuilder.
+		(moduleClass notNil
+			and: [NameAst isFastPathBuiltinName: attrName asSymbol on: moduleClass])
+				ifTrue: [v := aBuilder
+					send: #receiver:selector: to: (aBuilder globalNamed: #BoundMethod)
+					with: { imported. aBuilder obj: attrName asSymbol } env: 1]
+				ifFalse: [v := aBuilder
+					send: (guessed ifTrue: [#'___importFromStar___:'] ifFalse: [#'___pyAttrLoad___:'])
+					to: imported with: { aBuilder obj: attrName asSymbol } env: 1].
+		guessed
+			ifTrue: [
+				| leaf |
+				leaf := (aBuilder leafFor: #'___starValue___')
+					ifNil: [aBuilder tempNamed: #'___starValue___'].
+				aBuilder add: (aBuilder assign: leaf from: v).
+				aBuilder atNode: self.
+				aBuilder
+					unless: (aBuilder send: #== to: (aBuilder var: leaf)
+						with: { aBuilder obj: #'___starNameMissing___' } env: 0)
+					then: [
+						aBuilder add: (self
+							___emitIRImportStoreOf___: (self boundNameFor: alias)
+							from: (aBuilder var: leaf) on: aBuilder)]]
+			ifFalse: [
+				aBuilder atNode: self.
+				aBuilder add: (self
+					___emitIRImportStoreOf___: (self boundNameFor: alias) from: v on: aBuilder)]].
+	aBuilder atNode: self.
+	aBuilder add: (aBuilder
+		send: #'___mergePublicAttrsFrom___:' to: aBuilder selfNode
+		with: { self ___emitIRImportOf___: '*' on: aBuilder } env: 1).
+	^ self
+
+]
+
+{ #category : 'Grail-IR Codegen' }
 ImportFromAst >> ___emitIRStatementOn___: aBuilder [
 	"valueSourceFor:'s two shapes, one statement per alias.  The imported name
 	is the one-element fromlist so the importer answers the LEAF module:
@@ -61,45 +174,20 @@ ImportFromAst >> ___emitIRStatementOn___: aBuilder [
 	BoundMethod wrap the text emits instead of the attribute load:
 	  name := BoundMethod receiver: (<the import>) selector: #attr"
 
-	| absoluteName moduleClass |
-	absoluteName := self resolvedModuleName.
-	moduleClass := module isNil
-		ifTrue: [nil]
-		ifFalse: [CallAst resolveModuleClassForName: module asSymbol].
+	"A module body's star import (P4.2): see ___emitIRStarImportOn___:."
+	self wasStarImport ifTrue: [^ self ___emitIRStarImportOn___: aBuilder].
 	names do: [:alias |
-		| attrName imported v |
-		attrName := alias name asString.
-		aBuilder atNode: self.
-		imported := aBuilder
-			send: #'___import__:kw:' to: (self ___emitIRBuiltinsInstanceOn___: aBuilder)
-			with: { aBuilder arrayOf: {
-					aBuilder obj: absoluteName asString.
-					aBuilder nilLit.
-					aBuilder nilLit.
-					aBuilder arrayOf: { aBuilder obj: attrName }.
-					aBuilder obj: 0 }.
-				aBuilder nilLit }
-			env: 1.
-		v := (moduleClass notNil
-			and: [NameAst isFastPathBuiltinName: attrName asSymbol on: moduleClass])
-				ifTrue: [aBuilder
-					send: #receiver:selector: to: (aBuilder globalNamed: #BoundMethod)
-					with: { imported. aBuilder obj: attrName asSymbol } env: 1]
-				ifFalse: [aBuilder
-					send: #'___importFrom___:' to: imported
-					with: { aBuilder obj: attrName asSymbol } env: 1].
+		| v |
+		v := self ___emitIRImportValueFor___: alias on: aBuilder.
 		aBuilder atNode: self.
 		"Where the binding lands is ImportAst's rule, asked the same way: a
 		``global''-declared name binds the MODULE (``global _Unparser; from
-		_ast_unparse import Unparser as _Unparser'', ast.unparse), anything
-		else the local leaf."
-		(self ___nameStoreRoutesToModule___: (self boundNameFor: alias))
-			ifTrue: [aBuilder add: (self
-				___emitIRModuleScopeStoreOf___: (self boundNameFor: alias)
-				from: v on: aBuilder)]
-			ifFalse: [aBuilder add: (aBuilder
-				assign: (aBuilder leafFor: (self boundNameFor: alias) asSymbol)
-				from: v)]].
+		_ast_unparse import Unparser as _Unparser'', ast.unparse), an enclosing
+		function's local reached past a method-local class its setter cell
+		(#2233), anything else the local leaf."
+		aBuilder add: (self
+			___emitIRImportStoreOf___: (self boundNameFor: alias)
+			from: v on: aBuilder)].
 	^ self
 
 ]
@@ -144,7 +232,7 @@ ImportFromAst >> ___irEligibleStatementLocals___: localNames [
 	in a def) and is refused anyway.  resolvedModuleName walks to the ModuleAst
 	for a relative import; guarded, since eligibility must never raise."
 
-	self wasStarImport ifTrue: [^ false].
+	self wasStarImport ifTrue: [^ self ___irIsModuleBodyStarImport___].
 	"A relative import in exec'd source resolves at run time -- see
 	___importArgsSourceFor___: -- which only the text emit does."
 	self ___isRelativeInDoit___ ifTrue: [^ false].
@@ -156,9 +244,42 @@ ImportFromAst >> ___irEligibleStatementLocals___: localNames [
 	test_types SubinterpreterTests.setUpClass, all ``shape:ImportFromAst'')."
 	(self ___irBoundNames___ allSatisfy: [:n |
 		(localNames includes: n)
-			or: [self ___nameStoreRoutesToModule___: n asSymbol]])
+			or: [(self ___nameStoreRoutesToModule___: n asSymbol)
+			or: [(self ___importBindsClassCell___: n asSymbol)
+			or: [self ___inClassBodyRuntimeScope___]]]])
 		ifFalse: [^ false].
+	^ self ___irImportValueEligibleFor___: nil
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ImportFromAst >> ___irImportValueEligibleFor___: anAlias [
+	"Can ___emitIRImportValueFor___:on: build an alias's value?  Not for a star
+	import (a class body cannot hold one) or a relative import in a doit, and
+	only once the absolute module name resolves -- guarded, since eligibility
+	must never raise."
+
+	self wasStarImport ifTrue: [^ false].
+	self ___isRelativeInDoit___ ifTrue: [^ false].
 	^ [self resolvedModuleName notNil] on: Error do: [:ex | false]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ImportFromAst >> ___irIsModuleBodyStarImport___ [
+	"Can this star import be built through IR (___emitIRStarImportOn___:)?
+	Only in a module body being compiled -- a star import is a SyntaxError in
+	a def, and a doit's is the runtime merge into its scope dict, which only
+	the text emits -- with the ordinary import selector, and a module name
+	that resolves.  Guarded: eligibility never raises."
+
+	^ [CallAst moduleBodyBeingCompiled
+		and: [CallAst functionBeingCompiled isNil
+		and: [CallAst classBeingCompiled isNil
+		and: [ModuleAst compilingDoitScope isNil
+		and: [self ___builtinsAreOverridden___ not
+		and: [self resolvedModuleName notNil]]]]]]
+			on: Error do: [:ex | ex return: false]
 
 ]
 
@@ -253,7 +374,8 @@ ImportFromAst >> classBodyAttributePairs [
 
 	self wasStarImport ifTrue: [^ #()].
 	^ names collect: [:each |
-		(self boundNameFor: each) -> (RawSmalltalkAst source: (self valueSourceFor: each))]
+		(self boundNameFor: each)
+			-> (RawSmalltalkAst source: (self valueSourceFor: each) importer: self alias: each)]
 
 ]
 

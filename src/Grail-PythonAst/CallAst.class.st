@@ -152,11 +152,7 @@ CallAst class >> ___emitFreeVariableRead___: aSymbol parent: aNode on: aStream [
 	cells are emitted at the DEF SITE, in the enclosing scope, while the
 	locals() snapshot is emitted INSIDE the function body."
 
-	| nameNode |
-	nameNode := NameAst with: aSymbol.
-	nameNode ctx: LoadAst basicNew.
-	nameNode setParent: aNode.
-	nameNode printSmalltalkOn: aStream
+	(self ___freeVariableReadNode___: aSymbol parent: aNode) printSmalltalkOn: aStream
 
 ]
 
@@ -347,6 +343,20 @@ CallAst class >> ___freeVariableNamesFor___: aFunctionDefAst [
 
 ]
 
+{ #category : 'Grail-codegen helpers' }
+CallAst class >> ___freeVariableReadNode___: aSymbol parent: aNode [
+	"A load of aSymbol as it resolves AT aNode: the NameAst
+	___emitFreeVariableRead___:parent:on: compiles, and the class-body
+	locals() description (___emitClassBodyLocalsWith___:) hands its emitter."
+
+	| nameNode |
+	nameNode := NameAst with: aSymbol.
+	nameNode ctx: LoadAst basicNew.
+	nameNode setParent: aNode.
+	^ nameNode
+
+]
+
 { #category : 'Grail-other' }
 CallAst class >> ___freeVariableReadSource___: aSymbol parent: aNode [
 	"___emitFreeVariableRead___:parent:on: rendered to a String, so a caller
@@ -397,7 +407,7 @@ CallAst class >> ___inferredSlotAccessorFor___: aNameAst attr: attrString [
 	(aNameAst isKindOf: NameAst) ifFalse: [^ nil].
 	((self isSelfReference: aNameAst id)
 		and: [self selfParameterName == #self
-		and: [(aNameAst ___boundInNestedFunction___: aNameAst id) not]]) ifFalse: [^ nil].
+		and: [(aNameAst ___namesNoReceiver___: aNameAst id) not]]) ifFalse: [^ nil].
 	(inferred includes: attrString asSymbol) ifFalse: [^ nil].
 	^ '___pyattr_' , attrString asString , '___'
 
@@ -1969,6 +1979,110 @@ CallAst >> ___arityMismatchMessageFor___: aSymbol [
 
 ]
 
+{ #category : 'Grail-scoping' }
+CallAst >> ___classBodyEvalExecCall___ [
+	"The call a bare ``eval(src)'' / ``exec(src)'' written directly in a class
+	body stands for: ``eval(src, globals(), locals())''.
+
+	CPython runs a class body as a namespace and its bare eval() and exec() take
+	that namespace as their locals and the module's as their globals, so
+	``b = eval('a + 1')'' reads the class attribute ``a'' and ``exec('c = 3')''
+	binds a class attribute (#2341).  Grail's class body is no mapping, so the
+	two arguments are the ones the class body's own ``globals()'' and
+	``locals()'' already answer: the live module view, and the class-body
+	mapping of the names bound so far whose writes bind the class
+	(printClassBodyLocalsOn:, plan P3.6).  Built as a CALL rather than printed,
+	so the text and the IR-built method-local class helper each emit it with
+	the rewrites they already have for those two calls.
+
+	Before, the rewrite for a FUNCTION body took this call too -- inside a
+	method-local class the function being compiled is the enclosing def -- and
+	injected that def's locals: an eval read the enclosing function's variables
+	(which CPython's class body cannot see without a cell), and a name the
+	class helper did not carry stopped the whole module compiling with
+	``undefined symbol''.
+
+	The source argument is shared, not copied: it stays this call's child, and
+	is emitted once, by the new call.  The new nodes hang off this call's
+	parent, so every scope walk from them says what it says from here."
+
+	| call fn |
+	fn := NameAst new id: function id asSymbol; ctx: LoadAst basicNew; yourself.
+	call := CallAst new
+		function: fn;
+		arguments: {
+			arguments at: 1.
+			self ___syntheticFrameCallOf___: #'globals'.
+			self ___syntheticFrameCallOf___: #'locals' };
+		keywords: Array new;
+		yourself.
+	fn setParent: call.
+	fn setPositionFrom: function.
+	(call arguments at: 2) setParent: call.
+	(call arguments at: 3) setParent: call.
+	call setParent: parent.
+	call setPositionFrom: self.
+	^ call
+
+]
+
+{ #category : 'Grail-scoping' }
+CallAst >> ___classBodyHasBound___: aSymbol [
+	"Has the class body being emitted bound aSymbol by now -- the class-namespace
+	half of its LOAD_NAME?  The same name sets, gated the same way, that
+	NameAst >> ___emitClassBodyValueWith___: reads a class-body name from: a
+	sibling def or its alias, a @staticmethod, a nested class or a class
+	attribute once the statement binding it has run (classBodyBoundNames), and a
+	name bound in a class-body ``if'', whose binding is a run-time fact that read
+	answers with the module global when it did not run.
+
+	Asked by ___scopeCallNameIsBound___ only within the class body's own emit
+	window, never from a scope nested in it, and for the four scope-reading
+	names, which private-name mangling never touches."
+
+	| boundByNow |
+	boundByNow := CallAst classBodyBoundNames isNil
+		or: [CallAst classBodyBoundNames includes: aSymbol].
+	(CallAst classBodyConditionalNames notNil
+		and: [CallAst classBodyConditionalNames includes: aSymbol]) ifTrue: [^ true].
+	boundByNow ifFalse: [^ false].
+	(CallAst classMethodAliasTargets notNil
+		and: [CallAst classMethodAliasTargets includesKey: aSymbol]) ifTrue: [^ true].
+	^ { CallAst classFunctionNames. CallAst classStaticFunctionNames.
+		CallAst classNestedClassNames. CallAst classAttrNames }
+			anySatisfy: [:names | names notNil and: [names includes: aSymbol]]
+
+]
+
+{ #category : 'Grail-super' }
+CallAst >> ___classBodyLambdaOfSuper___ [
+	"The lambda whose first parameter a zero-argument ``super()'' here binds,
+	when the call sits in a LAMBDA written in a class body -- or nil.
+
+	CPython gives such a lambda the class's ``__class__'' cell, as it gives one
+	to a method, and super() reads its two implicit arguments off the lambda's
+	own frame: that cell, and the lambda's first positional argument (#2342).
+	Grail had no branch for it.  At module level the call fell to the method
+	rewrite and bound ``obj: self'' -- the module instance, not the lambda's
+	argument -- and in a method-local class it read the class through a cell
+	the module instance does not hold and raised ``super(): no arguments''.
+
+	THE INNERMOST FUNCTION SCOPE MUST BE A LAMBDA (___frameScope___) and the
+	scopes from it out to the class body lambdas too, or comprehensions, or the
+	header of a def the body evaluates (a lambda default).  A def BODY between
+	makes it a method's super(), which keeps its own rewrite.  Only while the
+	class body itself is emitted -- the class is then in the variable the body
+	builds it in, which the lambda's block closes over -- and not in a def the
+	body builds as a value, whose own frame the method rewrite already
+	describes."
+
+	(CallAst inClassBodyValueEmit == true
+		and: [CallAst classBodyValueDefNode isNil
+		and: [CallAst classBeingCompiled notNil]]) ifFalse: [^ nil].
+	^ self ___superLambdaInClassBody___
+
+]
+
 { #category : 'Grail-Direct Calls' }
 CallAst >> ___collectRebindableNamesIn___: aValue into: aSet nested: isNested [
 	"Helper of ___namesTheLookupCanRebindIn___."
@@ -2142,6 +2256,82 @@ CallAst >> ___directCallSelector___ [
 
 ]
 
+{ #category : 'Grail-super' }
+CallAst >> ___emitClassBodyLambdaSuperProxyWith___: e lambda: aLambda [
+	"The arm of a class-body lambda's ``super()'' inside the shadow probe,
+	through a ClassBuildEmitter so the text and the IR-built method-local class
+	helper share it:
+
+	    (Super @env1:checkedCls: (<cls> @env1:___grailOwnClassCellValueForSuper___)
+	        obj: <the lambda's first argument>)
+
+	or, for a lambda with no positional parameter, CPython's precondition 1,
+	``Super @env1:___noArguments___''.  The class is the class's OWN cell, read
+	off the variable the body builds it in (as ``__class__'' in a lambda is,
+	NameAst >> ___emitClassBodyOwnCellWith___:), so a lambda that runs on a
+	subclass instance still names its defining class.  ``checkedCls:'' is
+	CPython's supercheck, which a zero-argument super() applies when it is
+	constructed.  The argument is read as a name read at this call, which is
+	the lambda's parameter (its transport temp when the name is reserved)."
+
+	| first |
+	first := aLambda ___superArgumentName___.
+	first isNil ifTrue: [
+		^ e paren: [e send: #'___noArguments___' env: 1 to: [e var: 'Super']]].
+	"CPython creates the cell for this read, so the class must bind one."
+	CallAst classNeedsClassCell: true.
+	^ e paren: [
+		e send: #'checkedCls:obj:' env: 1 to: [e var: 'Super'] with: {
+			[e paren: [
+				e send: #'___grailOwnClassCellValueForSuper___' env: 1
+					to: [e var: CallAst ___classBeingCompiledVar___]]].
+			[e expressionNode: ((CallAst ___freeVariableReadNode___: first parent: self)
+				setPositionFrom: self; yourself)]}]
+
+]
+
+{ #category : 'Grail-codegen helpers' }
+CallAst >> ___emitClassBodyLocalsWith___: e [
+	"The class-body ``locals()'' / zero-argument ``vars()'' (printClassBodyLocalsOn:,
+	which says what it answers and why), written through a ClassBuildEmitter so
+	the text and the IR-built method-local class helper (#classBodyLocals, plan
+	P3.6) share one description:
+
+	    (((Python @env0:at: #builtins) @env0:___instance___)
+	        ___buildClassBodyLocals___: { { 'a'. [<read of a>] }. ... } forClass: <cls>)
+
+	One pair per name the body has bound so far (CallAst classBodyBoundNames),
+	each value read by a NameAst built here and compiled under the live
+	class-body context (CallAst class >> ___emitFreeVariableRead___:parent:on:),
+	so a sibling def, a prior attribute and a name bound behind codegen's back
+	read as any other class-body read of them does.
+
+	Each read is a BLOCK, which the runtime runs only for a name the class
+	body has bound at the moment of the call (builtins >>
+	___classBodyLocals___:forClass:, which is where the names and their order
+	come from).  The static names are no longer the whole answer: a name a
+	``try'', ``for'' or ``except'' binds, or one written through an earlier
+	locals(), has no statement of its own (#2324, #2352).  And they are no
+	longer certainly bound: after ``del x'' an eager read of ``x'' falls to the
+	module's ``x'', or, for an attribute whose accessor the delete removed, does
+	not compile into anything that can answer at all."
+
+	| builtinsInstance pairs |
+	builtinsInstance := [e paren: [
+		e send: #'___instance___' env: 0 to: [e paren: [
+			e send: #'at:' env: 0 to: [e var: 'Python'] with: {[e plainSymbol: 'builtins']}]]]].
+	pairs := (CallAst classBodyBoundNames ifNil: [#()]) asArray collect: [:each |
+		[e braceArray: {
+			[e string: each asString].
+			[e block: [
+				e expressionNode: (CallAst ___freeVariableReadNode___: each asSymbol parent: self)]]}]].
+	^ e paren: [
+		e send: #'___classBodyLocals___:forClass:' env: nil to: builtinsInstance with: {
+			[e terminatedBraceArray: pairs].
+			[e var: CallAst ___classBeingCompiledVar___]}]
+
+]
+
 { #category : 'Grail-IR Codegen' }
 CallAst >> ___emitIRArgumentsArrayOn___: aBuilder [
 	"The positional arguments' Array, as ___emitIRElementsArrayOn___:elts:
@@ -2261,43 +2451,19 @@ CallAst >> ___emitIRBuiltinShadowProbeOn___: aBuilder varargs: isVarargs name: a
 	shared; only one branch runs, so each argument is still evaluated at most
 	once.  The text twin duplicates its argument SOURCE for the same reason."
 
-	| bLeaf probeVal cond |
-	bLeaf := aBuilder tempNamed: self ___irShadowProbeTempSymbol___.
-	probeVal := aBuilder
-		send: #'dynamicInstVarAt:'
-		to: (self ___emitIRModuleInstanceOn___: aBuilder)
-		with: { aBuilder obj: aName asSymbol } env: 0.
-	aBuilder add: (aBuilder assign: bLeaf from: probeVal).
-	cond := aBuilder
-		send: #==
-		to: (aBuilder var: bLeaf)
-		with: { aBuilder nilLit } env: 0.
-	^ aBuilder
-			ifValue: cond
-			then: [
-				isVarargs
-					ifTrue: [| a k binst |
-						a := self ___emitIRArgumentsArrayOn___: aBuilder.
-						k := self ___emitIRKeywordsOn___: aBuilder.
-						aBuilder atNode: self.
-						binst := self ___emitIRBuiltinsInstanceOn___: aBuilder.
-						aBuilder add: (aBuilder
-							send: self bareCallVarargsSelector to: binst with: { a. k } env: 1)]
-					ifFalse: [| argVals binst |
-						argVals := (arguments collect: [:a | a ___emitIRValueOn___: aBuilder]) asArray.
-						aBuilder atNode: self.
-						binst := self ___emitIRBuiltinsInstanceOn___: aBuilder.
-						aBuilder add: (aBuilder
-							send: self bareCallFastPathSelector to: binst with: argVals env: 1)]]
-			else: [| a k |
+	^ self ___emitIRModuleSlotProbeOn___: aBuilder name: aName then: [
+		isVarargs
+			ifTrue: [| a k binst |
 				a := self ___emitIRArgumentsArrayOn___: aBuilder.
 				k := self ___emitIRKeywordsOn___: aBuilder.
 				aBuilder atNode: self.
-				aBuilder add: (aBuilder
-					send: #'___pyCallValue___:kw:'
-					to: (aBuilder var: bLeaf)
-					with: { a. k }
-					env: 1)]
+				binst := self ___emitIRBuiltinsInstanceOn___: aBuilder.
+				aBuilder send: self bareCallVarargsSelector to: binst with: { a. k } env: 1]
+			ifFalse: [| argVals binst |
+				argVals := (arguments collect: [:a | a ___emitIRValueOn___: aBuilder]) asArray.
+				aBuilder atNode: self.
+				binst := self ___emitIRBuiltinsInstanceOn___: aBuilder.
+				aBuilder send: self bareCallFastPathSelector to: binst with: argVals env: 1]]
 
 ]
 
@@ -2336,12 +2502,55 @@ CallAst >> ___emitIRCallKeywords___: aKeywordsValue on: aBuilder [
 ]
 
 { #category : 'Grail-IR Codegen' }
+CallAst >> ___emitIRClassBodyLambdaSuperOn___: aBuilder [
+	"The #classBodyLambdaSuper shape: printClassBodyLambdaSuperOn:'s probe and
+	arm.  The probe is built as ___emitIRSuperZeroOn___: builds it; the arm is
+	the shared description, through the helper's class build emitter, which
+	is the only place the class's build variable is in reach."
+
+	| lam probeBlk probeVal |
+	aBuilder classBuildEmitter isNil ifTrue: [
+		^ self error: 'CallAst: a class-body lambda super() outside a class helper built through IR'].
+	lam := self ___classBodyLambdaOfSuper___.
+	aBuilder atNode: self.
+	probeBlk := aBuilder blockWithArg: #'___sup___' do: [:supLeaf |
+		| cond |
+		cond := aBuilder send: #== to: (aBuilder var: supLeaf) with: { aBuilder nilLit } env: 0.
+		aBuilder
+			if: cond
+			then: [aBuilder add: (aBuilder classBuildEmitter valueOf: [
+				self ___emitClassBodyLambdaSuperProxyWith___: aBuilder classBuildEmitter lambda: lam])]
+			else: [aBuilder add: (aBuilder
+				send: #value:value: to: (aBuilder var: supLeaf)
+				with: { aBuilder arrayOf: #(). aBuilder nilLit } env: 1)]].
+	probeVal := aBuilder
+		send: #'___grailShadowedSuper___'
+		to: (self ___irModuleInstanceOn___: aBuilder) with: { } env: 1.
+	^ aBuilder send: #value: to: probeBlk with: { probeVal } env: 0
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+CallAst >> ___emitIRClassBodyLocalsOn___: aBuilder [
+	"The #classBodyLocals shape: the class-body locals() / vars() the text
+	writes (___emitClassBodyLocalsWith___:), through the helper's class build
+	emitter.  Reached only in a class body's emit window, so only by a
+	method-local class helper built through IR."
+
+	aBuilder classBuildEmitter isNil ifTrue: [
+		^ self error: 'CallAst: a class-body locals() outside a class helper built through IR'].
+	^ aBuilder classBuildEmitter valueOf: [
+		self ___emitClassBodyLocalsWith___: aBuilder classBuildEmitter]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
 CallAst >> ___emitIRClassBodySiblingCallOn___: aBuilder [
 	"The #classBodySiblingCall shape: ``((UnboundMethod @env1:definingClass:
 	<cls> selector: #'f') @env1:value: { args } value: kw)'', the text's
 	class-body call of a sibling def, with the class under construction read
-	through the helper's class build emitter as the text helper's compile
-	reads it."
+	through the helper's class build emitter as the text arm's compile of the
+	class build reads it."
 
 	| cls um argsArray kw |
 	cls := aBuilder classBuildEmitter valueOf: [
@@ -2537,6 +2746,27 @@ CallAst >> ___emitIRKwargsSplat___: anExpr on: aBuilder [
 ]
 
 { #category : 'Grail-IR Codegen' }
+CallAst >> ___emitIRLambdaLocalsSnapshotOn___: aBuilder lambda: aLambda [
+	"printLambdaLocalsSnapshotOn:lambda:, through IR: the same names in the same
+	order, each read as a name read at this call."
+
+	| pairs |
+	pairs := (aLambda ___snapshotLocalNamesAt___: self) collect: [:each |
+		aBuilder arrayOf: {
+			aBuilder obj: each asString.
+			(aLambda ___bindsByWalrusOnly___: each)
+				ifTrue: [aBuilder localVar: each]
+				ifFalse: [self ___emitIRFreeVariableRead___: each parent: self on: aBuilder] }].
+	aBuilder atNode: self.
+	^ aBuilder
+		send: #'___buildLocals___:'
+		to: (self ___emitIRBuiltinsInstanceOn___: aBuilder)
+		with: { aBuilder arrayOf: pairs asArray }
+		env: 1
+
+]
+
+{ #category : 'Grail-IR Codegen' }
 CallAst >> ___emitIRLocalsSnapshotOn___: aBuilder [
 	"``(builtins instance) ___buildLocals___: { {'name'. <read>}. ... }'' -- the
 	IR twin of printFunctionLocalsSnapshotOn:, in the same ORDER, which is
@@ -2557,7 +2787,24 @@ CallAst >> ___emitIRLocalsSnapshotOn___: aBuilder [
 	has no leaf for it the two paths would disagree about what the dict holds.
 	Better to fall back than to answer a different dict."
 
-	| fn names paramNames pairs reserved |
+	| fn names paramNames pairs reserved scope |
+	"A lambda's own frame (#2326), not the def it is written in."
+	scope := self ___frameScope___.
+	(scope isKindOf: LambdaAst) ifTrue: [
+		^ self ___emitIRLambdaLocalsSnapshotOn___: aBuilder lambda: scope].
+	"A comprehension in a CLASS body: its own targets, as printBareEvalExecOn:
+	writes them there (___printCompTargetLocalsOn___:names:), never the def
+	the class is written in.  At MODULE scope (P4.3c), where there is no
+	function to snapshot, the same: printBareEvalExecOn:'s ``fn isNil'' arm."
+	((scope isKindOf: ClassDefAst) or: [CallAst functionBeingCompiled isNil]) ifTrue: [
+		pairs := self ___enclosingComprehensionTargetNames___ collect: [:each |
+			aBuilder arrayOf: { aBuilder obj: each asString. aBuilder localVar: each asSymbol }].
+		aBuilder atNode: self.
+		^ aBuilder
+			send: #'___buildLocals___:'
+			to: (self ___emitIRBuiltinsInstanceOn___: aBuilder)
+			with: { aBuilder arrayOf: pairs asArray }
+			env: 1].
 	fn := CallAst functionBeingCompiled.
 	names := fn body variables asSortedCollection: [:a :b | a asString <= b asString].
 	paramNames := fn allParameterNames.
@@ -2702,6 +2949,45 @@ CallAst >> ___emitIRModuleSelfSendOn___: aBuilder varargs: isVarargs [
 ]
 
 { #category : 'Grail-IR Codegen' }
+CallAst >> ___emitIRModuleSlotProbeOn___: aBuilder name: aName then: aBlock [
+	"printGlobalShadowProbeOn:name:then: -- the IR twin, around whatever IR aBlock
+	answers for the unshadowed call:
+
+	  ___bs<d>___ := <module> dynamicInstVarAt: #name.
+	  ___bs<d>___ == nil
+	      ifTrue:  [<aBlock's value>]
+	      ifFalse: [___bs<d>___ ___pyCallValue___: { args } kw: kw]
+
+	Shared by the builtin calls (___emitIRBuiltinShadowProbeOn___:varargs:name:)
+	and the scope-reading rewrites (___emitIRScopeCallShape___:on:, #2374)."
+
+	| bLeaf probeVal cond |
+	bLeaf := aBuilder tempNamed: self ___irShadowProbeTempSymbol___.
+	probeVal := aBuilder
+		send: #'dynamicInstVarAt:'
+		to: (self ___emitIRModuleInstanceOn___: aBuilder)
+		with: { aBuilder obj: aName asSymbol } env: 0.
+	aBuilder add: (aBuilder assign: bLeaf from: probeVal).
+	cond := aBuilder
+		send: #==
+		to: (aBuilder var: bLeaf)
+		with: { aBuilder nilLit } env: 0.
+	^ aBuilder
+			ifValue: cond
+			then: [aBuilder add: aBlock value]
+			else: [| a k |
+				a := self ___emitIRArgumentsArrayOn___: aBuilder.
+				k := self ___emitIRKeywordsOn___: aBuilder.
+				aBuilder atNode: self.
+				aBuilder add: (aBuilder
+					send: #'___pyCallValue___:kw:'
+					to: (aBuilder var: bLeaf)
+					with: { a. k }
+					env: 1)]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
 CallAst >> ___emitIRModuleStoreReceiverOn___: aBuilder [
 	"AbstractNode >> ___moduleStoreReceiverExpr___ as an IR node: ``self'' in
 	the module body and its top-level defs, where self IS the module instance,
@@ -2722,19 +3008,62 @@ CallAst >> ___emitIRModuleStoreReceiverOn___: aBuilder [
 ]
 
 { #category : 'Grail-IR Codegen' }
+CallAst >> ___emitIRScopeCallShape___: aShape on: aBuilder [
+	"A bare ``globals()'', ``locals()'' / ``vars()'' or ``dir()'' whose name is
+	the builtin here (___scopeCallNameIsBound___ false): the rewrite aShape
+	names, inside the probe of the module's slot when the name may be a module
+	global at run time (___scopeCallProbeName___, #2374) -- the text's
+	printGlobalShadowProbeOn:name:then: around ___printScopeCallRewriteOn___:."
+
+	| probe emit |
+	emit := [
+		aShape == #localsSnapshot ifTrue: [self ___emitIRLocalsSnapshotOn___: aBuilder]
+		ifFalse: [aShape == #globalsView ifTrue: [self ___emitIRGlobalsViewOn___: aBuilder]
+		ifFalse: [aShape == #dirOfScope ifTrue: [self ___emitIRDirOfScopeOn___: aBuilder]
+		ifFalse: [aShape == #moduleComprehensionLocals
+			ifTrue: [self ___emitIRScopeNamespaceOn___: aBuilder]
+			ifFalse: [self ___emitIRClassBodyLocalsOn___: aBuilder]]]]].
+	probe := self ___scopeCallProbeName___.
+	probe isNil ifTrue: [^ emit value].
+	^ self ___emitIRModuleSlotProbeOn___: aBuilder name: probe then: emit
+
+]
+
+{ #category : 'Grail-IR Codegen' }
 CallAst >> ___emitIRScopeNamespaceOn___: aBuilder [
 	"The namespace printLocalsCallOn: would print HERE, as an IR node: the
-	function's locals snapshot in function scope, the live module view at
-	module scope.  Those are the only two of its five cases the IR path
+	function's locals snapshot in function scope -- a lambda's own when the
+	call is in one (#2326) -- the live module view at module scope.  Those are the only two of its five cases the IR path
 	spells; the shape tests that reach this (#localsSnapshot, #globalsView,
 	#dirOfScope) each exclude a class body and a MODULE-scope comprehension
 	already, so this method needs no test for them -- it must not be called
 	from a shape that admits one.  A comprehension inside a FUNCTION is the
 	snapshot arm, which appends its targets."
 
-	^ CallAst functionBeingCompiled notNil
-		ifTrue: [self ___emitIRLocalsSnapshotOn___: aBuilder]
-		ifFalse: [self ___emitIRGlobalsViewOn___: aBuilder]
+	| scope |
+	scope := self ___frameScope___.
+	(scope isKindOf: LambdaAst) ifTrue: [^ self ___emitIRLocalsSnapshotOn___: aBuilder].
+	"A class body (plan P3.7b): printLocalsCallOn:'s class-body case -- a
+	comprehension's own targets, or the names the body has bound so far."
+	(CallAst inClassBodyValueEmit == true and: [scope isKindOf: ClassDefAst]) ifTrue: [
+		^ self ___enclosingComprehensionTargetNames___ isEmpty
+			ifTrue: [self ___emitIRClassBodyLocalsOn___: aBuilder]
+			ifFalse: [self ___emitIRLocalsSnapshotOn___: aBuilder]].
+	CallAst functionBeingCompiled notNil ifTrue: [^ self ___emitIRLocalsSnapshotOn___: aBuilder].
+	"A comprehension at module scope (P4.3c): printLocalsCallOn:'s module arm
+	inside one -- ``___evalScopeFor___: <module> locals: <its targets>'', a
+	copy of the globals with the targets laid over them."
+	self ___enclosingComprehensionTargetNames___ isEmpty ifFalse: [
+		| recv targets |
+		recv := self ___emitIRModuleStoreReceiverOn___: aBuilder.
+		targets := self ___emitIRLocalsSnapshotOn___: aBuilder.
+		aBuilder atNode: self.
+		^ aBuilder
+			send: #'___evalScopeFor___:locals:'
+			to: (self ___emitIRBuiltinsInstanceOn___: aBuilder)
+			with: { recv. targets }
+			env: 1].
+	^ self ___emitIRGlobalsViewOn___: aBuilder
 
 ]
 
@@ -2980,10 +3309,9 @@ CallAst >> ___emitIRValueOn___: aBuilder [
 			with: { argsArray. kw } env: 1].
 	shape == #moduleSelfSend ifTrue: [^ self ___emitIRModuleSelfSendOn___: aBuilder varargs: false].
 	shape == #moduleSelfSendVarargs ifTrue: [^ self ___emitIRModuleSelfSendOn___: aBuilder varargs: true].
-	shape == #localsSnapshot ifTrue: [^ self ___emitIRLocalsSnapshotOn___: aBuilder].
+	(#(#localsSnapshot #globalsView #dirOfScope #moduleComprehensionLocals #classBodyLocals)
+		includes: shape) ifTrue: [^ self ___emitIRScopeCallShape___: shape on: aBuilder].
 	shape == #bareEvalExec ifTrue: [^ self ___emitIRBareEvalExecOn___: aBuilder].
-	shape == #globalsView ifTrue: [^ self ___emitIRGlobalsViewOn___: aBuilder].
-	shape == #dirOfScope ifTrue: [^ self ___emitIRDirOfScopeOn___: aBuilder].
 	shape == #superZero ifTrue: [^ self ___emitIRSuperZeroOn___: aBuilder].
 	shape == #arityMismatch ifTrue: [^ self ___emitIRArityMismatchOn___: aBuilder].
 	shape == #superExplicit ifTrue: [^ self ___emitIRSuperExplicitOn___: aBuilder].
@@ -3048,6 +3376,8 @@ CallAst >> ___emitIRValueOn___: aBuilder [
 		aBuilder atNode: self.
 		^ aBuilder send: self ___directCallSelector___ to: recv with: argVals env: 1].
 	shape == #classBodySiblingCall ifTrue: [^ self ___emitIRClassBodySiblingCallOn___: aBuilder].
+	shape == #classBodyEvalExec ifTrue: [^ self ___classBodyEvalExecCall___ ___emitIRValueOn___: aBuilder].
+	shape == #classBodyLambdaSuper ifTrue: [^ self ___emitIRClassBodyLambdaSuperOn___: aBuilder].
 	"#attrLegacy and #general: load THEN call through the unified protocol --
 	the loaded value might be a BoundMethod, a class, or any callable."
 	^ self ___emitIRGeneralCallOn___: aBuilder
@@ -3112,59 +3442,21 @@ CallAst >> ___emitSmalltalkOn___: aStream [
 	  * No keyword arguments at the call site (kwargs calls use the
 	    varargs form instead)."
 
-	| fastSelector knownBuiltinName |
-	"0. `globals()` — return the enclosing module's namespace as a LIVE
-	dict view (PyModuleDict).  The raw module instance is incoherent as a
-	Python dict — user globals live in dynamic instVars while the
-	inherited SymbolDictionary slot is empty, so `g['x']` missed real
-	globals and `g.keys()` executed the inherited kernel method
-	(docs/LEGB.md).  The view reads through the same
-	___globalAt___:otherwise: chain bare-name loads use and writes create
-	real globals.  ___moduleStoreReceiverExpr___ picks the receiver:
-	`self` in the module body / top-level defs, the module singleton
-	inside a user class method (where `self` is the Python instance).
-	Still only matches the bare-name 0-arg call shape at compile time —
-	`globals` aliased through a local is not rewritten."
-	((function isKindOf: NameAst)
-		and: [function id = #'globals'
-			and: [arguments isEmpty and: [keywords isEmpty]]])
-				ifTrue: [
-					aStream
-						nextPutAll: '(PyModuleDict @env0:on: ';
-						nextPutAll: self ___globalsOnlyViewReceiverExpr___;
-						nextPutAll: ')'.
-					^self].
-
-	"0b. `locals()` / zero-arg `vars()` — compile-time rewrite.  Inside
-	a function body (CallAst functionBeingCompiled is set by
-	FunctionDefAst >> printBodyOn:), emit a pair-array of every name in
-	the function scope; builtins ___buildLocals___: filters the
-	still-unbound ones (Smalltalk nil ≡ unbound — Python None is the
-	None singleton) and answers a dict.  At module body scope locals()
-	IS globals(), so emit the PyModuleDict live view like the globals()
-	case above.
-	vars() with no argument is locals() by definition (the 1-arg form
-	dispatches to builtins vars: normally).  Same caveat as globals():
-	only the bare-name 0-arg call shape is rewritten."
-	((function isKindOf: NameAst)
-		and: [(function id = #'locals' or: [function id = #'vars'])
-			and: [arguments isEmpty and: [keywords isEmpty]]])
-				ifTrue: [^ self printLocalsCallOn: aStream].
-
-	"0b'. Zero-arg ``dir()'' -- the names in the CURRENT scope, sorted.  Python
-	defines it as exactly that, so it rewrites through the same machinery
-	locals() uses rather than inventing a second way to find the scope: the
-	one-argument form ``dir(x)'' is an ordinary builtins call and is untouched.
-	Without this a bare dir() had no receiver to inspect at all and raised
-	TypeError (test_listcomps test_code_replace)."
-	((function isKindOf: NameAst)
-		and: [function id = #'dir'
-			and: [arguments isEmpty and: [keywords isEmpty]]])
-				ifTrue: [
-					aStream nextPutAll: '((Python @env0:at: #builtins) @env0:___instance___) @env1:___dirOfNamespace___: ('.
-					self printLocalsCallOn: aStream.
-					aStream nextPutAll: ')'.
-					^ self].
+	| fastSelector knownBuiltinName probe |
+	"0 / 0b / 0b'. A bare ``globals()'', ``locals()'' / ``vars()'' or ``dir()'':
+	the compile-time rewrite of a call that reads the calling scope
+	(___printScopeCallRewriteOn___:, where each of the three is described) --
+	but only where the NAME is the builtin (#2374).  A name the program binds
+	ahead of the module's globals -- a local, a closure, a comprehension
+	target, a class-body binding -- makes this an ordinary call, which the
+	forms below emit (___scopeCallNameIsBound___).  A module global comes and
+	goes as the module runs, so the rewrite is wrapped in the probe of the
+	module's slot every builtin call makes (___scopeCallProbeName___)."
+	(self ___isScopeReadingCall___ and: [self ___scopeCallNameIsBound___ not]) ifTrue: [
+		probe := self ___scopeCallProbeName___.
+		probe isNil ifTrue: [^ self ___printScopeCallRewriteOn___: aStream].
+		^ self printGlobalShadowProbeOn: aStream name: probe
+			then: [self ___printScopeCallRewriteOn___: aStream]].
 
 	"0c. Bare `eval(expr)` / `exec(src)` INSIDE A FUNCTION with NO explicit
 	globals/locals — compile-time rewrite that injects the enclosing
@@ -3182,11 +3474,19 @@ CallAst >> ___emitSmalltalkOn___: aStream [
 	module global (vs a local) from a bare in-function eval is an accepted
 	gap; injecting the live module view here is unsafe when eval runs outside
 	a real module instance (the eval()/exec() harness passes a nil receiver)."
+	"In a CLASS BODY the namespace is the class's (#2341): the bare call stands
+	for ``eval(src, globals(), locals())'' there, and each of those has its
+	class-body rewrite already (___classBodyEvalExecCall___)."
+	self ___isClassBodyBareEvalExec___ ifTrue: [
+		^ self ___classBodyEvalExecCall___ printSmalltalkOn: aStream].
 	((function isKindOf: NameAst)
 		and: [(function id = #'eval' or: [function id = #'exec'])
 			and: [arguments size = 1
 				and: [keywords isEmpty
-					and: [CallAst functionBeingCompiled notNil
+					and: [(CallAst functionBeingCompiled notNil
+						or: ["INSIDE A LAMBDA at module level, which has a frame
+						of its own to inject (printLambdaLocalsSnapshotOn:lambda:)."
+						self ___frameScope___ isKindOf: LambdaAst])
 						or: ["INSIDE A COMPREHENSION AT MODULE SCOPE the rewrite is
 						needed for the same reason: the comprehension's target is a
 						block temp, so the empty-scope form cannot resolve it and
@@ -3197,6 +3497,13 @@ CallAst >> ___emitSmalltalkOn___: aStream [
 						already resolved module names."
 						self ___enclosingComprehensionTargetNames___ notEmpty]]]]])
 				ifTrue: [^ self printBareEvalExecOn: aStream].
+
+	"A zero-argument ``super()'' in a LAMBDA written in a class body takes its
+	two arguments off the lambda's frame: the class's own cell and the lambda's
+	first parameter (#2342).  Ahead of the method rewrites below, which would
+	bind the Smalltalk receiver instead."
+	self ___classBodyLambdaOfSuper___ ifNotNil: [:lam |
+		^ self printClassBodyLambdaSuperOn: aStream lambda: lam].
 
 	"CPYTHON'S PRECONDITIONS, ahead of the rewrite that assumes they hold.
 	``super()'' with no arguments does not guess -- it inspects the running
@@ -3809,89 +4116,155 @@ CallAst >> ___irCallShapeUnguarded___ [
 	(function isKindOf: NameAst) ifTrue: [
 		"``super()'' / ``super(C, obj)'': the text's two Super-proxy rewrites."
 		(self ___irSuperShape___) ifNotNil: [:sup | ^ sup].
-		"``globals()'' (cut 83): the text's step-0 COMPILE-TIME rewrite to a live
-		PyModuleDict view.  Despite the census row's name this is not
-		frame-sensitive at all -- the receiver is chosen at compile time by
-		___globalsViewReceiverExpr___ -- so the IR path can spell it.  The
-		match is the text's exactly: the BARE NAME with no arguments and no
-		keywords.  ``globals'' reached through a local alias is not a NameAst
-		function at all and never gets here, and a local literally NAMED
-		globals is rewritten by the text too (its step 0 runs before any
-		shadowing test) -- reproducing that is the point.
-		A DOIT is excluded: there the text's receiver is ``___pyGlobals___'',
-		a symbol-list scope the IR builder has no leaf for, and IR refuses
-		doits everywhere else already."
-		((function id = #'globals'
-			or: [(function id = #'locals' or: [function id = #'vars'])
+		"A scope-reading call of a NAME the program binds is not the builtin
+		(#2374).  printSmalltalkOn: skips its steps 0 / 0b / 0b' for it, so none
+		of the scope shapes below may claim it: it goes on to the ordinary probes
+		after them, as the text goes on to its later forms.  Both ask the one
+		predicate, ___scopeCallNameIsBound___; a MODULE global is not one of its
+		bindings, and the emit probes for it (___scopeCallProbeName___)."
+		self ___scopeCallNameIsBound___ ifFalse: [
+			"A frame call in a LAMBDA, wherever the lambda is written: the lambda's
+			own snapshot (printLambdaLocalsSnapshotOn:lambda:, #2326), which
+			___emitIRLocalsSnapshotOn___: and ___emitIRScopeNamespaceOn___: build
+			for it.  Ahead of the scope cases below, none of which is a lambda's."
+			((#(#'locals' #'vars' #'dir') includes: function id)
+				and: [arguments isEmpty
+				and: [keywords isEmpty
+				and: [self ___frameScope___ isKindOf: LambdaAst]]])
+					ifTrue: [^ function id = #'dir' ifTrue: [#dirOfScope] ifFalse: [#localsSnapshot]].
+			"``globals()'' (cut 83): the text's step-0 COMPILE-TIME rewrite to a live
+			PyModuleDict view.  Despite the census row's name this is not
+			frame-sensitive at all -- the receiver is chosen at compile time by
+			___globalsViewReceiverExpr___ -- so the IR path can spell it.  The
+			match is the text's exactly: the BARE NAME with no arguments and no
+			keywords.  ``globals'' reached through a local alias is not a NameAst
+			function at all and never gets here, and a binding NAMED globals never
+			gets this far (___scopeCallNameIsBound___, above).
+			A DOIT is excluded: there the text's receiver is ``___pyGlobals___'',
+			a symbol-list scope the IR builder has no leaf for, and IR refuses
+			doits everywhere else already."
+			((function id = #'globals'
+				or: [(function id = #'locals' or: [function id = #'vars'])
+					and: [CallAst inClassBodyValueEmit not
+					and: [CallAst functionBeingCompiled isNil
+					and: [self ___enclosingComprehensionTargetNames___ isEmpty]]]])
+				and: [arguments isEmpty
+				and: [keywords isEmpty
+				and: [ModuleAst compilingDoitScope isNil
+				and: [CallAst moduleClassBeingCompiled notNil]]]])
+					ifTrue: [^ #globalsView].
+			"``locals()'' / zero-arg ``vars()'' (cut 84), in FUNCTION scope only.
+			printLocalsCallOn: has five scope cases; this takes the one that is a
+			plain snapshot of the enclosing function's names.  The other four stay
+			on text and are named for the census:
+			  * a CLASS BODY reports the names bound so far, through a different
+			    helper (printClassBodyLocalsOn:);
+			  * inside a COMPREHENSION, in a class body or at module scope, the
+			    scope is the comprehension's own targets;
+			  * at MODULE scope outside a comprehension locals() IS globals(),
+			    which #globalsView above already emits -- so that case is admitted
+			    there rather than here.
+			A comprehension in a FUNCTION is not among them, and used to be refused
+			as if it were (`CallAst:frameSensitive-locals' / `-vars'): the text
+			takes the plain function snapshot there too, and that snapshot appends
+			the enclosing comprehensions' targets (PEP 709 inlines the
+			comprehension, so CPython's locals() shows both).
+			___emitIRLocalsSnapshotOn___: appends the same names, read through
+			the clause block's temps."
+			((function id = #'locals' or: [function id = #'vars'])
+				and: [arguments isEmpty
+				and: [keywords isEmpty
 				and: [CallAst inClassBodyValueEmit not
-				and: [CallAst functionBeingCompiled isNil
-				and: [self ___enclosingComprehensionTargetNames___ isEmpty]]]])
-			and: [arguments isEmpty
-			and: [keywords isEmpty
-			and: [ModuleAst compilingDoitScope isNil
-			and: [CallAst moduleClassBeingCompiled notNil]]]])
-				ifTrue: [^ #globalsView].
-		"``locals()'' / zero-arg ``vars()'' (cut 84), in FUNCTION scope only.
-		printLocalsCallOn: has five scope cases; this takes the one that is a
-		plain snapshot of the enclosing function's names.  The other four stay
-		on text and are named for the census:
-		  * a CLASS BODY reports the names bound so far, through a different
-		    helper (printClassBodyLocalsOn:);
-		  * inside a COMPREHENSION, in a class body or at module scope, the
-		    scope is the comprehension's own targets;
-		  * at MODULE scope outside a comprehension locals() IS globals(),
-		    which #globalsView above already emits -- so that case is admitted
-		    there rather than here.
-		A comprehension in a FUNCTION is not among them, and used to be refused
-		as if it were (`CallAst:frameSensitive-locals' / `-vars'): the text
-		takes the plain function snapshot there too, and that snapshot appends
-		the enclosing comprehensions' targets (PEP 709 inlines the
-		comprehension, so CPython's locals() shows both).
-		___emitIRLocalsSnapshotOn___: appends the same names, read through
-		the clause block's temps."
-		((function id = #'locals' or: [function id = #'vars'])
-			and: [arguments isEmpty
-			and: [keywords isEmpty
-			and: [CallAst inClassBodyValueEmit not
-			and: [CallAst functionBeingCompiled notNil
-				or: [self ___irSnapshotScopeIsAFunction___]]]]])
-				ifTrue: [^ #localsSnapshot].
-		"Bare ``dir()'' (cut 85): the text's step-0b' rewrite, which is
-		___dirOfNamespace___: applied to whatever printLocalsCallOn: would
-		print here.  So this admits EXACTLY the two scopes cut 83 and cut 84
-		taught the IR path to spell -- a function body (a comprehension inside
-		one included, as #localsSnapshot now admits it), and module scope --
-		and refuses the other cases (class body, and a comprehension at module
-		scope) for the same reasons those cuts refuse them.  ``dir(x)'' is an
-		ordinary builtins call and takes a different route entirely."
-		(function id = #'dir'
-			and: [arguments isEmpty
-			and: [keywords isEmpty
-			and: [CallAst inClassBodyValueEmit not
-			and: [(CallAst functionBeingCompiled notNil
-					or: [self ___irSnapshotScopeIsAFunction___])
-				or: [self ___enclosingComprehensionTargetNames___ isEmpty
-					and: [ModuleAst compilingDoitScope isNil
-					and: [CallAst moduleClassBeingCompiled notNil]]]]]]])
-				ifTrue: [^ #dirOfScope].
-		"locals/vars/dir/eval/exec/super have rewrite semantics the text
-		special-cases BEFORE any fast path -- but ONLY IN THE SHAPES IT
-		REWRITES, and this used to refuse the NAME at any arity.  That is why
-		the census family reads so much larger than the rewrites it is named
-		for: every refusing `frameSensitive-dir' site in the stdlib is
-		``dir(obj)'', the ONE-ARGUMENT form, which the text does not rewrite at
-		all -- it falls through to the ordinary builtins dispatch, exactly like
-		``len(obj)''.  Same for ``vars(obj)'', and for eval/exec given an
-		explicit globals/locals argument.
+				and: [CallAst functionBeingCompiled notNil
+					or: [self ___irSnapshotScopeIsAFunction___]]]]])
+					ifTrue: [^ #localsSnapshot].
+			"...and in a CLASS BODY (plan P3.6): printLocalsCallOn:'s class-body
+			case, the names the body has bound so far, connected to the class
+			(printClassBodyLocalsOn:), outside a comprehension, whose own targets
+			are its scope.  Only a method-local class helper built through IR
+			emits inside the class body's window; a lambda's and a
+			comprehension's own frame calls take the shapes above."
+			((function id = #'locals' or: [function id = #'vars'])
+				and: [arguments isEmpty
+				and: [keywords isEmpty
+				and: [CallAst inClassBodyValueEmit == true
+				and: [CallAst classBeingCompiled notNil
+				and: [ModuleAst compilingDoitScope isNil
+				and: [self ___enclosingComprehensionTargetNames___ isEmpty]]]]]])
+					ifTrue: [^ #classBodyLocals].
+			"...and in a COMPREHENSION of a class body (plan P3.7b): the
+			comprehension's own targets, as printLocalsCallOn: writes them there
+			(___printCompTargetLocalsOn___:names:) -- ___emitIRLocalsSnapshotOn___:'s
+			ClassDefAst branch, which a bare eval/exec there already takes."
+			((#(#'locals' #'vars' #'dir') includes: function id)
+				and: [arguments isEmpty
+				and: [keywords isEmpty
+				and: [CallAst inClassBodyValueEmit == true
+				and: [CallAst classBeingCompiled notNil
+				and: [ModuleAst compilingDoitScope isNil
+				and: [(self ___frameScope___ isKindOf: ClassDefAst)
+				and: [self ___enclosingComprehensionTargetNames___ notEmpty]]]]]]])
+					ifTrue: [^ function id = #'dir' ifTrue: [#dirOfScope] ifFalse: [#localsSnapshot]].
+			"...and a bare ``dir()'' in the CLASS BODY itself (plan P3.7b): the
+			text's ___dirOfNamespace___: over the class-body locals() P3.6 writes
+			(#classBodyLocals), which ___emitIRScopeNamespaceOn___: builds."
+			(function id = #'dir'
+				and: [arguments isEmpty
+				and: [keywords isEmpty
+				and: [CallAst inClassBodyValueEmit == true
+				and: [CallAst classBeingCompiled notNil
+				and: [ModuleAst compilingDoitScope isNil
+				and: [self ___enclosingComprehensionTargetNames___ isEmpty]]]]]])
+					ifTrue: [^ #dirOfScope].
+			"Bare ``dir()'' (cut 85): the text's step-0b' rewrite, which is
+			___dirOfNamespace___: applied to whatever printLocalsCallOn: would
+			print here.  So this admits EXACTLY the two scopes cut 83 and cut 84
+			taught the IR path to spell -- a function body (a comprehension inside
+			one included, as #localsSnapshot now admits it), and module scope --
+			and refuses the other cases (class body, and a comprehension at module
+			scope) for the same reasons those cuts refuse them.  ``dir(x)'' is an
+			ordinary builtins call and takes a different route entirely."
+			(function id = #'dir'
+				and: [arguments isEmpty
+				and: [keywords isEmpty
+				and: [CallAst inClassBodyValueEmit not
+				and: [(CallAst functionBeingCompiled notNil
+						or: [self ___irSnapshotScopeIsAFunction___])
+					or: [self ___enclosingComprehensionTargetNames___ isEmpty
+						and: [ModuleAst compilingDoitScope isNil
+						and: [CallAst moduleClassBeingCompiled notNil]]]]]]])
+					ifTrue: [^ #dirOfScope].
+			"locals/vars/dir/eval/exec/super have rewrite semantics the text
+			special-cases BEFORE any fast path -- but ONLY IN THE SHAPES IT
+			REWRITES, and this used to refuse the NAME at any arity.  That is why
+			the census family reads so much larger than the rewrites it is named
+			for: every refusing `frameSensitive-dir' site in the stdlib is
+			``dir(obj)'', the ONE-ARGUMENT form, which the text does not rewrite at
+			all -- it falls through to the ordinary builtins dispatch, exactly like
+			``len(obj)''.  Same for ``vars(obj)'', and for eval/exec given an
+			explicit globals/locals argument.
 
-		So refuse only what the text's step 0 actually claims and the shapes
-		above could not spell; anything else carries on to the probes below and
-		compiles as the ordinary call it is.  The conditions here are copied
-		from those step-0 tests, and must stay in step with them: if the text
-		rewrites a shape the IR path cannot spell, the answer must be a refusal
-		and not a plain call to a builtin that never sees the frame."
-		(#(#'globals' #'locals' #'vars' #'dir') includes: function id) ifTrue: [
-			(arguments isEmpty and: [keywords isEmpty]) ifTrue: [^ nil]].
+			So refuse only what the text's step 0 actually claims and the shapes
+			above could not spell; anything else carries on to the probes below and
+			compiles as the ordinary call it is.  The conditions here are copied
+			from those step-0 tests, and must stay in step with them: if the text
+			rewrites a shape the IR path cannot spell, the answer must be a refusal
+			and not a plain call to a builtin that never sees the frame."
+			"...and in a COMPREHENSION AT MODULE SCOPE (plan P4.3c): printLocalsCallOn:'s
+			module arm inside a comprehension, the module's globals with the
+			comprehension's own targets laid over them, as a copy -- and bare
+			dir() the same namespace through ___dirOfNamespace___:, as step 0b'
+			routes it.  ___emitIRScopeNamespaceOn___: builds that namespace."
+			((#(#'locals' #'vars' #'dir') includes: function id)
+				and: [arguments isEmpty
+				and: [keywords isEmpty
+				and: [CallAst inClassBodyValueEmit not
+				and: [ModuleAst compilingDoitScope isNil
+				and: [CallAst moduleClassBeingCompiled notNil
+				and: [self ___irIsModuleComprehensionScope___]]]]]])
+					ifTrue: [^ function id = #'dir' ifTrue: [#dirOfScope] ifFalse: [#moduleComprehensionLocals]].
+			(#(#'globals' #'locals' #'vars' #'dir') includes: function id) ifTrue: [
+				(arguments isEmpty and: [keywords isEmpty]) ifTrue: [^ nil]]].
 		"eval/exec refuse at EVERY arity, unlike the four above, and the
 		reason is a RUNTIME one that no shape test can see.  ``eval(e, g, l)''
 		whose g and l hold None means, in CPython, ``use the caller's
@@ -3973,6 +4346,13 @@ CallAst >> ___irCallShapeUnguarded___ [
 		see ___irEvalExecRefusalReason___, and see the ``eval'' half of the note
 		there for why a compile-context read would not do."
 		(#(#'eval' #'exec') includes: function id) ifTrue: [
+			"A bare eval()/exec() directly in a class body: the call it stands
+			for, ``eval(src, globals(), locals())'' (#2341)."
+			self ___isClassBodyBareEvalExec___ ifTrue: [^ #classBodyEvalExec].
+			"...and in a COMPREHENSION of a class body: the comprehension's
+			own scope, step 0c's comprehension arm (the targets over the
+			module's globals)."
+			self ___isClassBodyComprehensionBareEvalExec___ ifTrue: [^ #bareEvalExec].
 			self ___irEvalExecRefusalReason___ notNil ifTrue: [^ nil].
 			"Step 0c's rewrite, in the two scopes the IR path can spell it
 			(cut: the bare rewrite).  Anything else eval/exec reaches here as
@@ -4120,8 +4500,12 @@ CallAst >> ___irEvalExecRefusalReason___ [
 
 	| shape |
 	shape := self ___irEvalScopeShape___.
+	"A comprehension at MODULE scope (P4.3c) is step 0c's other arm, the
+	globals with the comprehension's targets, which ___emitIRBareEvalExecOn___:
+	now spells (___emitIRLocalsSnapshotOn___:'s targets-only arm)."
 	(self ___irIsBareEvalExecRewrite___
-		and: [self ___irSnapshotScopeIsAFunction___ not])
+		and: [self ___irSnapshotScopeIsAFunction___ not
+		and: [self ___irIsModuleComprehensionScope___ not]])
 			ifTrue: [^ #bareRewrite].
 	^ nil
 
@@ -4218,6 +4602,24 @@ CallAst >> ___irIsBareEvalExecRewrite___ [
 	(arguments size = 1 and: [keywords isEmpty]) ifFalse: [^ false].
 	^ self ___irEvalScopeKinds___ anySatisfy: [:k |
 		k == #def or: [k == #lambda or: [k == #comprehension]]]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+CallAst >> ___irIsModuleComprehensionScope___ [
+	"Is this call inside a comprehension's own scope -- past its first
+	iterable, which the enclosing scope evaluates -- with no def, lambda or
+	class around it: a comprehension at MODULE scope (plan P4.3c)?  Read off
+	the parent chain, as ___irEvalScopeKinds___ reads it, so the eligibility
+	probe and the emit agree.  There the text's locals(), vars(), dir() and
+	bare eval / exec take the module's globals with the comprehension's own
+	targets over them."
+
+	| kinds |
+	kinds := self ___irEvalScopeKinds___.
+	^ kinds notEmpty
+		and: [(kinds allSatisfy: [:k | k == #comprehension])
+		and: [self ___enclosingComprehensionTargetNames___ notEmpty]]
 
 ]
 
@@ -4428,9 +4830,10 @@ CallAst >> ___irSnapshotScopeIsAFunction___ [
 	___globalsViewReceiverExpr___, and a CLASS BODY, which is not a namespace
 	the snapshot models (bucket P3).
 
-	A LAMBDA cannot reach this at all -- it holds an expression, and step 0c's
-	rewrite is a statement-level one -- but it is admitted by the same rule it
-	would take if it could, since a lambda's own scope is a def's."
+	A LAMBDA is admitted by the same rule, since a lambda's own scope is a
+	def's: step 0c does rewrite a bare eval() in one, and both paths hand it
+	the LAMBDA's own snapshot (CallAst >> printLambdaLocalsSnapshotOn:lambda:,
+	#2326), not the def it is written in."
 
 	| kinds |
 	"Comprehensions are skipped: they are inlined into whatever encloses them,
@@ -4487,6 +4890,9 @@ CallAst >> ___irSuperShape___ [
 	((function isKindOf: NameAst) and: [function id = #'super']) ifFalse: [^ nil].
 	keywords isEmpty ifFalse: [^ nil].
 	self ___superNameIsShadowed___ ifTrue: [^ nil].
+	"In a lambda written in a class body (#2342): printSmalltalkOn: takes it
+	before any of the shapes below."
+	self ___classBodyLambdaOfSuper___ ifNotNil: [:lam | ^ #classBodyLambdaSuper].
 	CallAst moduleClassBeingCompiled isNil ifTrue: [^ nil].
 	"A ZERO-ARGUMENT super() WITH NO CLASS -- ``def h(x): return super()'' at
 	module scope.  CPython compiles it and raises at the call; the text's two
@@ -4565,13 +4971,74 @@ CallAst >> ___irSuperStaysOnText___ [
 	now.  (``super(**{})'' is the same shape on both paths and so raises where
 	CPython, seeing no keywords, binds a proxy -- a text divergence, not one
 	this path introduces.)"
-	(arguments isEmpty and: [keywords isEmpty]) ifTrue: [^ true].
+	"AT MODULE SCOPE -- no def and no class around the call, at most a lambda
+	or a comprehension (P4.3c) -- the text has no super arm: each of its
+	zero-argument arms needs a function or a class being compiled, so it
+	falls through to the ordinary call, and the builtin raises CPython's
+	``super(): no arguments''.  The ordinary call is what this path emits
+	there too."
+	(arguments isEmpty and: [keywords isEmpty]) ifTrue: [
+		^ self ___irEvalScopeKinds___ anySatisfy: [:k | k == #def or: [k == #class]]].
 	"REASON 2 IS GONE: the emit no longer assumes the first argument names
 	the class being compiled.  It takes the cell only for a method-local
 	class naming ITSELF, and otherwise falls through to the module-instance
 	accessor or the plain argument emit -- which is exactly what the text
 	does, so there is no longer a spelling here without a twin."
 	^ false
+
+]
+
+{ #category : 'Grail-scoping' }
+CallAst >> ___isClassBodyBareEvalExec___ [
+	"Is this a bare ``eval(src)'' / ``exec(src)'' -- one positional, no keywords
+	-- written directly in a class body, outside any lambda or comprehension of
+	it, while that body is emitted?  It stands for ___classBodyEvalExecCall___.
+
+	Inside a comprehension of the body the scope is the comprehension's own
+	(PEP 709 does not inline one in a class body), so step 0c's comprehension
+	arm takes the call there, as it does at module scope."
+
+	^ (function isKindOf: NameAst)
+		and: [(function id = #'eval' or: [function id = #'exec'])
+		and: [arguments size = 1
+		and: [keywords isEmpty
+		and: [CallAst inClassBodyValueEmit == true
+		and: [(self ___frameScope___ isKindOf: ClassDefAst)
+		and: [self ___enclosingComprehensionTargetNames___ isEmpty]]]]]]
+
+]
+
+{ #category : 'Grail-scoping' }
+CallAst >> ___isClassBodyComprehensionBareEvalExec___ [
+	"Is this a bare ``eval(src)'' / ``exec(src)'' in a COMPREHENSION of a class
+	body, outside any lambda?  The comprehension is a scope of its own there,
+	so step 0c gives the call its targets over the module's globals
+	(printBareEvalExecOn:), and ___emitIRLocalsSnapshotOn___: builds the same
+	targets.  Read off the tree, so the IR class helper's refusal walk can ask
+	it too."
+
+	^ (function isKindOf: NameAst)
+		and: [(function id = #'eval' or: [function id = #'exec'])
+		and: [arguments size = 1
+		and: [keywords isEmpty
+		and: [ModuleAst compilingDoitScope isNil
+		and: [(self ___frameScope___ isKindOf: ClassDefAst)
+		and: [self ___enclosingComprehensionTargetNames___ notEmpty]]]]]]
+
+]
+
+{ #category : 'Grail-scoping' }
+CallAst >> ___isScopeReadingCall___ [
+	"Is this a bare call, with no arguments, of one of the four builtins that read
+	the calling scope -- ``globals()'', ``locals()'', ``vars()'', ``dir()'' -- the
+	shape printSmalltalkOn:'s steps 0, 0b and 0b' rewrite, and
+	___irCallShapeUnguarded___'s scope shapes spell for IR?  Whether the NAME is
+	the builtin there is ___scopeCallNameIsBound___'s question."
+
+	^ (function isKindOf: NameAst)
+		and: [(#(#'globals' #'locals' #'vars' #'dir') includes: function id asSymbol)
+		and: [arguments isEmpty
+		and: [keywords isEmpty]]]
 
 ]
 
@@ -4700,6 +5167,69 @@ CallAst >> ___passesItsSplatWhole___ [
 	``h(1, *1)'' says ``Value after *''."
 
 	^ arguments size = 1 and: [arguments first isKindOf: StarredAst]
+
+]
+
+{ #category : 'Grail-other' }
+CallAst >> ___printScopeCallRewriteOn___: aStream [
+	"printSmalltalkOn:'s steps 0, 0b and 0b': the compile-time rewrite of a bare
+	``globals()'', ``locals()'' / ``vars()'' or ``dir()'' into the scope it reads.
+	The caller has established that the name is the builtin here
+	(___scopeCallNameIsBound___) and probes the module's slot around this when
+	it may not be at run time (___scopeCallProbeName___)."
+
+	"0. `globals()` — return the enclosing module's namespace as a LIVE
+	dict view (PyModuleDict).  The raw module instance is incoherent as a
+	Python dict — user globals live in dynamic instVars while the
+	inherited SymbolDictionary slot is empty, so `g['x']` missed real
+	globals and `g.keys()` executed the inherited kernel method
+	(docs/LEGB.md).  The view reads through the same
+	___globalAt___:otherwise: chain bare-name loads use and writes create
+	real globals.  ___moduleStoreReceiverExpr___ picks the receiver:
+	`self` in the module body / top-level defs, the module singleton
+	inside a user class method (where `self` is the Python instance).
+	Still only matches the bare-name 0-arg call shape at compile time —
+	`globals` aliased through a local is not rewritten."
+	((function isKindOf: NameAst)
+		and: [function id = #'globals'
+			and: [arguments isEmpty and: [keywords isEmpty]]])
+				ifTrue: [
+					aStream
+						nextPutAll: '(PyModuleDict @env0:on: ';
+						nextPutAll: self ___globalsOnlyViewReceiverExpr___;
+						nextPutAll: ')'.
+					^self].
+
+	"0b. `locals()` / zero-arg `vars()` — compile-time rewrite.  Inside
+	a function body (CallAst functionBeingCompiled is set by
+	FunctionDefAst >> printBodyOn:), emit a pair-array of every name in
+	the function scope; builtins ___buildLocals___: filters the
+	still-unbound ones (Smalltalk nil ≡ unbound — Python None is the
+	None singleton) and answers a dict.  At module body scope locals()
+	IS globals(), so emit the PyModuleDict live view like the globals()
+	case above.
+	vars() with no argument is locals() by definition (the 1-arg form
+	dispatches to builtins vars: normally).  Same caveat as globals():
+	only the bare-name 0-arg call shape is rewritten."
+	((function isKindOf: NameAst)
+		and: [(function id = #'locals' or: [function id = #'vars'])
+			and: [arguments isEmpty and: [keywords isEmpty]]])
+				ifTrue: [^ self printLocalsCallOn: aStream].
+
+	"0b'. Zero-arg ``dir()'' -- the names in the CURRENT scope, sorted.  Python
+	defines it as exactly that, so it rewrites through the same machinery
+	locals() uses rather than inventing a second way to find the scope: the
+	one-argument form ``dir(x)'' is an ordinary builtins call and is untouched.
+	Without this a bare dir() had no receiver to inspect at all and raised
+	TypeError (test_listcomps test_code_replace)."
+	((function isKindOf: NameAst)
+		and: [function id = #'dir'
+			and: [arguments isEmpty and: [keywords isEmpty]]])
+				ifTrue: [
+					aStream nextPutAll: '((Python @env0:at: #builtins) @env0:___instance___) @env1:___dirOfNamespace___: ('.
+					self printLocalsCallOn: aStream.
+					aStream nextPutAll: ')'.
+					^ self].
 
 ]
 
@@ -4841,6 +5371,84 @@ CallAst >> ___receiverRootName___: aNode [
 
 ]
 
+{ #category : 'Grail-scoping' }
+CallAst >> ___scopeCallNameIsBound___ [
+	"Does the program bind this scope-reading call's name where the call reads it
+	BEFORE the module's globals (#2374)?  Then the name is not the builtin, the
+	call is an ordinary call of whatever it holds, and neither path may rewrite
+	it.
+
+	CPython has no ``globals()'' form.  Its compiler loads the NAME, exactly as
+	for ``len(x)'', and only the builtin function, once called, reads the frame
+	that called it.  Grail does that reading at compile time instead -- the
+	rewrites of printSmalltalkOn:'s steps 0, 0b and 0b' and their IR shapes --
+	and used to do it before asking what the name was, so a def's
+	``dir = lambda: ...'' or a class body's ``globals = ...'' still answered
+	the scope.
+
+	Answered from compile-time facts, in the order a read resolves the name:
+	  * a binding of an enclosing def or lambda -- a local, a parameter, an
+	    import, a def or class, a ``for'' / ``with'' / ``except'' / walrus or
+	    match target, an enclosing def's (a closure, ``nonlocal'' included) --
+	    or a comprehension target: ___localBindingShadows___:, the guard tier
+	    the builtin fast paths use, which leaves a ``global''-declared name to
+	    the module;
+	  * in the class body's own emit window, and not from a lambda, comprehension
+	    or def inside it (whose reads skip the class namespace), a binding the
+	    class body has made by now (___classBodyHasBound___:);
+	  * a def of the module, which the module self-send calls (and probes);
+	  * in a doit, a name the caller's namespace seeded or its top level binds.
+
+	A MODULE GLOBAL is deliberately not among them.  It is bound and unbound as
+	the module runs -- before its statement, after ``del'', by a def's
+	``global'' declaration, through ``globals()[name]'' -- and CPython calls the
+	builtin whenever the module does not hold it.  So the rewrite stays, and
+	___scopeCallProbeName___ wraps it in the run-time probe of the module's
+	slot every builtin call already makes.
+
+	ONE predicate, asked by printSmalltalkOn: and by ___irCallShapeUnguarded___,
+	so the two paths stand down for the same calls."
+
+	| nm |
+	self ___isScopeReadingCall___ ifFalse: [^ false].
+	nm := function id asSymbol.
+	(function ___localBindingShadows___: nm) ifTrue: [^ true].
+	(CallAst inClassBodyValueEmit == true
+		and: [function ___inNestedScopeWithinClassBody___ not
+		and: [self ___classBodyHasBound___: nm]]) ifTrue: [^ true].
+	(CallAst moduleFunctionNames notNil
+		and: [CallAst moduleFunctionNames includes: nm]) ifTrue: [^ true].
+	ModuleAst compilingDoitScope notNil ifTrue: [
+		(ModuleAst compilingDoitScope objectNamed: (NameAst doitScopeNameFor: nm))
+			notNil ifTrue: [^ true].
+		(function ___boundAtTopLevel___: nm) ifTrue: [^ true]].
+	^ false
+
+]
+
+{ #category : 'Grail-scoping' }
+CallAst >> ___scopeCallProbeName___ [
+	"The module-global slot to probe before a scope-reading rewrite runs, or nil
+	for none: the run-time half of ___scopeCallNameIsBound___ (#2374), and the
+	same probe, for the same reason, as a builtin call's
+	(___moduleGlobalShadowName___, test_dynamic's test_globals_shadow_builtins).
+
+	CPython's ``dir()'' in a def is LOAD_GLOBAL: the module's own ``dir'' if it
+	holds one at that moment, the builtin otherwise.  So the rewrite runs when
+	the module's slot is empty and the slot's value is called when it is not --
+	which covers a module that binds the name before or after the call, deletes
+	it, binds it from a def's ``global'' declaration, or through its namespace
+	where no statement names it at all.  One dynamicInstVarAt: per call, inlined
+	(printGlobalShadowProbeOn:name:then:).
+
+	Nil where no module slot can be the binding: a doit, a module def's name, a
+	local binding -- ___moduleGlobalShadowName___'s own exclusions."
+
+	self ___isScopeReadingCall___ ifFalse: [^ nil].
+	^ self ___moduleGlobalShadowName___
+
+]
+
 { #category : 'Grail-Direct Calls' }
 CallAst >> ___statement: aStmt assigns: aSymbol [
 	"Does aStmt, having completed, leave aSymbol bound?  A plain, augmented or
@@ -4898,6 +5506,30 @@ CallAst >> ___superArgZeroGuardName___ [
 	nm == nil ifTrue: [^ nil].
 	(CallAst isSelfReference: nm asSymbol) ifTrue: [^ nil].
 	^ NameAst ___transportIdentifierFor___: nm asSymbol
+
+]
+
+{ #category : 'Grail-super' }
+CallAst >> ___superLambdaInClassBody___ [
+	"___classBodyLambdaOfSuper___'s answer read off the tree alone, the half
+	that needs no emit window."
+
+	| lam scope |
+	((function isKindOf: NameAst)
+		and: [function id = #'super'
+		and: [arguments isEmpty
+		and: [keywords isEmpty]]]) ifFalse: [^ nil].
+	self ___superNameIsShadowed___ ifTrue: [^ nil].
+	lam := self ___frameScope___.
+	(lam isKindOf: LambdaAst) ifFalse: [^ nil].
+	"Out through enclosing lambdas, which pass the cell down, to the class
+	body (#2357's ___classBodyScope___, which stops at any function BODY); a
+	def body on the way makes it a method's."
+	scope := lam.
+	[scope isKindOf: LambdaAst] whileTrue: [
+		scope ___classBodyScope___ ifNotNil: [:cls | ^ lam].
+		scope := scope ___frameScope___].
+	^ nil
 
 ]
 
@@ -4978,6 +5610,22 @@ CallAst >> ___superObjTempName___ [
 			and: [compiledDef notNil and: [valueDef ___bodyHolds___: compiledDef parent]]])
 				ifFalse: [^ nil].
 	^ self ___superArgZeroGuardName___
+
+]
+
+{ #category : 'Grail-scoping' }
+CallAst >> ___syntheticFrameCallOf___: aSymbol [
+	"A zero-argument call of the builtin aSymbol (``globals'' / ``locals''),
+	positioned at this call, for ___classBodyEvalExecCall___ to parent."
+
+	| fn call |
+	fn := NameAst new id: aSymbol; ctx: LoadAst basicNew; yourself.
+	"The builtin's, whatever the program binds to the name (#2374)."
+	call := BuiltinScopeCallAst new function: fn; arguments: Array new; keywords: Array new; yourself.
+	fn setParent: call.
+	fn setPositionFrom: self.
+	call setPositionFrom: self.
+	^ call
 
 ]
 
@@ -5261,7 +5909,15 @@ CallAst >> classSelfSendSelector [
 	(self class isInClassMethodContext) ifFalse: [^nil].
 	(function isKindOf: AttributeAst) ifFalse: [^nil].
 	(function value isKindOf: NameAst) ifFalse: [^nil].
-	(self class isSelfReference: function value id) ifFalse: [^nil].
+	"The fast path sends to Smalltalk self, so the name has to BE the
+	receiver, as the receiver read decides it (NameAst >>
+	___irIsSelfReceiver___): not merely spelled like it.  A lambda or a nested
+	def whose own first parameter is ``self'' (``f = lambda self: self.hi()''
+	in a class body, ``def inner(self): return self.hi()'' in a method) has a
+	local of that name, and a class-body read of it is no receiver at all --
+	Smalltalk self is then the module instance, whose ``hi'' answered nil
+	(#2366)."
+	function value ___irIsSelfReceiver___ ifFalse: [^nil].
 	attrName := function ___mangledAttr___.
 	attrSym := attrName asSymbol.
 	(self class classFunctionNames includes: attrSym) ifFalse: [^nil].
@@ -5294,7 +5950,8 @@ CallAst >> classSelfSendVarargsSelector [
 	(self class isInClassMethodContext) ifFalse: [^nil].
 	(function isKindOf: AttributeAst) ifFalse: [^nil].
 	(function value isKindOf: NameAst) ifFalse: [^nil].
-	(self class isSelfReference: function value id) ifFalse: [^nil].
+	"Only for the receiver itself -- see classSelfSendSelector (#2366)."
+	function value ___irIsSelfReceiver___ ifFalse: [^nil].
 	attrName := function ___mangledAttr___.
 	(self class classFunctionNames includes: attrName asSymbol) ifFalse: [^nil].
 	"See classSelfSendSelector: a wrapped def must not be self-sent at all."
@@ -5809,7 +6466,7 @@ CallAst >> printBareEvalExecOn: aStream [
 	module view, and tolerates a nil/non-module receiver, which is what
 	made injecting globals here unsafe before."
 
-	| fn |
+	| fn scope |
 	fn := CallAst functionBeingCompiled.
 	aStream nextPutAll: '(((Python @env0:at: #builtins) @env0:___instance___) _'.
 	aStream nextPutAll: function id asString.
@@ -5832,7 +6489,16 @@ CallAst >> printBareEvalExecOn: aStream [
 	could not see the exec's globals."
 	aStream nextPutAll: self ___globalsViewReceiverExpr___.
 	aStream nextPutAll: ' locals: '.
-	fn isNil
+	"A LAMBDA's own frame, not the def it is written in (#2326's eval
+	sibling); a comprehension in a CLASS body is a scope of its own, whose
+	locals are its targets, not the enclosing def's names (#2341)."
+	scope := self ___frameScope___.
+	(scope isKindOf: LambdaAst) ifTrue: [
+		self printLambdaLocalsSnapshotOn: aStream lambda: scope.
+		aStream nextPutAll: ')'.
+		aStream nextPutAll: '. } kw: nil)'.
+		^ self].
+	(fn isNil or: [scope isKindOf: ClassDefAst])
 		ifTrue: [
 			self ___printCompTargetLocalsOn___: aStream
 				names: self ___enclosingComprehensionTargetNames___]
@@ -5852,6 +6518,20 @@ CallAst >> printCalleeOrNilOn: aStream [
 
 	(function isKindOf: NameAst) ifFalse: [^ aStream nextPutAll: 'nil'].
 	function printSmalltalkWithParenthesisOn: aStream
+
+]
+
+{ #category : 'Grail-super' }
+CallAst >> printClassBodyLambdaSuperOn: aStream lambda: aLambda [
+	"A zero-argument ``super()'' in a lambda written in a class body
+	(___classBodyLambdaOfSuper___), inside the run-time shadow probe every
+	zero-argument super() gets (___printShadowableSuperOn___:arm:).  The arm is
+	___emitClassBodyLambdaSuperProxyWith___:lambda:, which the IR-built
+	method-local class helper writes too."
+
+	self ___printShadowableSuperOn___: aStream arm: [
+		self ___emitClassBodyLambdaSuperProxyWith___: (ClassBuildTextEmitter on: aStream)
+			lambda: aLambda]
 
 ]
 
@@ -5875,12 +6555,15 @@ CallAst >> printClassBodyLocalsOn: aStream [
 	            def m(self): return x
 	            z = list(locals())      # ['y', 'm'] -- 'x' must not be here
 
-	``bound so far'' comes from CallAst classBodyBoundNames, which ClassDefAst
-	already computes per attribute for sequential-execution ordering, so a name
-	bound LATER in the body is correctly absent too.  Each value is read by
-	letting a NameAst compile itself under the live class-body context, which
-	routes a sibling def to a BoundMethod and a plain attribute to the class
-	store -- the same expressions any other class-body reference emits.
+	``bound so far'' is a RUNTIME fact: the class keeps the order its body
+	binds names in as the body runs (object >> ___classBodyBindingOrder___), so
+	a name bound in a ``try'', ``for'' or ``except'', or through an earlier
+	locals() write, is listed, a deleted one is not, and a name bound LATER in
+	the body is correctly absent.  The values of the names a statement before
+	the call binds (CallAst classBodyBoundNames) are read by letting a NameAst
+	compile itself under the live class-body context, which routes a sibling
+	def to a BoundMethod and a plain attribute to the class store -- the same
+	expressions any other class-body reference emits.
 
 	Grail's class bodies compile to static attribute stores rather than
 	executing into a real mapping, so the entries are a SNAPSHOT -- an instance
@@ -5896,20 +6579,12 @@ CallAst >> printClassBodyLocalsOn: aStream [
 	``__module__'' / ``__qualname__'' / ``__firstlineno__'' entries CPython
 	seeds a class namespace with are absent -- they are not names the body
 	binds, and emitting two of the three would be no closer to CPython than
-	emitting none.  And the order is the class body's binding order rather
-	than a dict's insertion order over those dunders first."
+	emitting none (#2346).  The order is otherwise a dict's: the order the body
+	first bound each name in, a name bound again after a ``del'' at the end."
 
-	| bound |
-	bound := CallAst classBodyBoundNames.
-	aStream nextPutAll: '(((Python @env0:at: #builtins) @env0:___instance___) ___buildClassBodyLocals___: { '.
-	bound ifNotNil: [
-		bound do: [:each |
-			aStream nextPutAll: '{ '''; nextPutAll: each asString; nextPutAll: '''. '.
-			CallAst ___emitFreeVariableRead___: each asSymbol parent: self on: aStream.
-			aStream nextPutAll: ' }. ']].
-	aStream nextPutAll: '} forClass: '.
-	aStream nextPutAll: CallAst ___classBeingCompiledVar___.
-	aStream nextPutAll: ')'
+	"Written through a ClassBuildEmitter, which the IR-built method-local class
+	helper shares (___emitClassBodyLocalsWith___:, plan P3.6)."
+	^ self ___emitClassBodyLocalsWith___: (ClassBuildTextEmitter on: aStream)
 
 ]
 
@@ -6217,6 +6892,44 @@ CallAst >> printKwargsSplatCheckOn: aStream [
 ]
 
 { #category : 'Grail-other' }
+CallAst >> printLambdaLocalsSnapshotOn: aStream lambda: aLambda [
+	"``((builtins instance) ___buildLocals___: { {'q'. q}. ... })'' -- the
+	locals of the LAMBDA this call sits in: what locals(), vars(), dir() and a
+	bare eval() or exec() see there (#2326).
+
+	A lambda is a function scope of its own, and CPython's locals() in one is
+	its parameters, any walrus target in its body, the free variables it
+	reads, and the targets of a comprehension between it and the call -- never
+	the names of the scope around it.  Grail used the enclosing FUNCTION's
+	snapshot (printFunctionLocalsSnapshotOn:, which asks
+	``CallAst functionBeingCompiled'' and so names the def the lambda is
+	written in), and at module level and in a class body the module's or the
+	class body's names, where a lambda's names stand down to the module and
+	raised NameError.
+
+	Each value is a name read at this call (CallAst class >>
+	___emitFreeVariableRead___:parent:on:), so a parameter is the block's
+	temp, a reserved name its transport temp, and a free variable whatever an
+	ordinary read of it in the lambda compiles to -- except a walrus target,
+	which is the block's bare temp: a read of one not yet bound raises
+	UnboundLocalError, and CPython's locals() leaves it out instead.
+	___buildLocals___: drops the names still unbound (nil)."
+
+	aStream nextPutAll: '(((Python @env0:at: #builtins) @env0:___instance___) ___buildLocals___: { '.
+	(aLambda ___snapshotLocalNamesAt___: self) do: [:each |
+		aStream
+			nextPutAll: '{ ''';
+			nextPutAll: each asString;
+			nextPutAll: '''. '.
+		(aLambda ___bindsByWalrusOnly___: each)
+			ifTrue: [aStream nextPutAll: (NameAst ___transportIdentifierFor___: each)]
+			ifFalse: [CallAst ___emitFreeVariableRead___: each parent: self on: aStream].
+		aStream nextPutAll: ' }. '].
+	aStream nextPutAll: '})'
+
+]
+
+{ #category : 'Grail-other' }
 CallAst >> printLocalsCallOn: aStream [
 	"Emit the compile-time rewrite of a bare 0-arg ``locals()`` call.
 
@@ -6237,7 +6950,13 @@ CallAst >> printLocalsCallOn: aStream [
 	what CPython's class-body locals() reports -- see
 	printClassBodyLocalsOn:."
 
-	| fn |
+	| fn scope |
+	"A LAMBDA before anything else: it is a function scope of its own wherever
+	it is written -- in a def, in a class body, at module level -- and none of
+	the cases below describes it (printLambdaLocalsSnapshotOn:lambda:, #2326)."
+	scope := self ___frameScope___.
+	(scope isKindOf: LambdaAst) ifTrue: [
+		^ self printLambdaLocalsSnapshotOn: aStream lambda: scope].
 	"Class body FIRST: inside one, functionBeingCompiled is still the
 	ENCLOSING function (the classdef is emitted in its scope), so without
 	this test a class-body locals() answered that function's locals -- names

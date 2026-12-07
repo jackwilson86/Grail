@@ -366,6 +366,60 @@ NameAst >> ___boundInNestedFunction___: aSymbol [
 ]
 
 { #category : 'other' }
+NameAst >> ___classScopeHidesReceiver___: aSymbol [
+	"True when this name, read or stored where it is, cannot be the receiver
+	of the method being compiled because a CLASS STATEMENT lies between it and
+	that method (#2363).
+
+	CallAst >> isSelfReference: compares a name with selfParameterName, and
+	while a class BODY is emitted that is the receiver name of the class's own
+	methods -- ``self'' whenever no method says otherwise -- which has nothing
+	to do with the body.  So a class-body ``self = NS(); y = self'' read the
+	Smalltalk receiver (the module instance of a module-level class, the
+	enclosing method's receiver of a method-local one), and since #2304
+	``self.attr = 1'' stored on it.  CPython reads the class namespace, then
+	the scopes enclosing the class, so once the walk outward leaves a class
+	body:
+
+	- the class body claims a name it binds, when the name is in that body and
+	  not in a function nested inside it (a lambda or def does not see the
+	  class namespace);
+	- the method the class is built in is the receiver only under its OWN
+	  receiver name, and a static method has none;
+	- reaching the module means a module global, never the receiver.
+
+	A name in a method body reaches its method before any class, and answers
+	false: the common case is untouched.  Bindings in plain functions are
+	___boundInNestedFunction___:'s question, which ___namesNoReceiver___: asks
+	beside this one."
+
+	| node child pastClass inFunction |
+	child := self.
+	node := parent.
+	pastClass := false.
+	inFunction := false.
+	[node notNil] whileTrue: [
+		((node isKindOf: InstanceFunctionDefAst)
+			or: [(node isKindOf: ClassFunctionDefAst)
+			or: [node isKindOf: StaticFunctionDefAst]]) ifTrue: [
+				pastClass ifFalse: [^ false].
+				(node isKindOf: StaticFunctionDefAst) ifTrue: [^ true].
+				^ (node ___receiverParamName___ ifNil: [^ true]) asSymbol ~~ aSymbol asSymbol].
+		(((node isKindOf: FunctionDefAst) or: [node isKindOf: LambdaAst])
+			and: [self ___defScopesName___: node enteredFrom: child])
+				ifTrue: [inFunction := true].
+		((node isKindOf: ClassDefAst) and: [node body == child]) ifTrue: [
+			(inFunction not
+				and: [(node body writes ifNil: [#()]) includes: aSymbol asSymbol])
+					ifTrue: [^ true].
+			pastClass := true].
+		child := node.
+		node := node parent].
+	^ pastClass
+
+]
+
+{ #category : 'other' }
 NameAst >> ___compGeneratorsOf___: compNode [
 	"The `generators' sequence of a comprehension node, by instVar index --
 	AST nodes have no public getters."
@@ -531,6 +585,39 @@ NameAst >> ___emitClassBodyClassCellWith___: e [
 ]
 
 { #category : 'Grail-codegen helpers' }
+NameAst >> ___emitClassBodyDynamicReadWith___: e [
+	"A class-body value read in a body that calls locals() or vars()
+	(CallAst classBodyDynamicLocals), written through a ClassBuildEmitter so
+	the text and the IR-built method-local class helper share it (plan P3.6):
+
+	    ((<cls> @env1:___classBodyDynamicRead___: #'x') @env0:ifNil: [<read>])
+
+	CPython reads every class-body name with LOAD_NAME, which asks the body's
+	namespace first, so ``locals()['x'] = 43'' followed by ``y = x'' reads 43.
+	Grail resolves the namespace half statically, which is exact only for a
+	body whose bindings are all statements.  A write through the body's
+	locals() binds a name no statement mentions in the per-class holder, so
+	the read asks the class for it first, without walking the bases (LOAD_NAME
+	never sees an inherited attribute), and otherwise reads the name as it
+	would have been read: the class-body value read itself, entered again
+	with the probe off.  See ___emitSmalltalkOn___:'s CLASS-BODY LOAD_NAME
+	branch, which still writes this for the reads this description does not
+	cover (a doit, a def built as a value); the text both write is the same."
+
+	^ e paren: [
+		e send: #'ifNil:' env: 0
+			to: [e paren: [
+				e send: #'___classBodyDynamicRead___:' env: 1
+					to: [e var: CallAst ___classBeingCompiledVar___]
+					with: {[e symbol: self ___mangledId___]}]]
+			with: {[e block: [
+				CallAst classBodyDynamicLocals: false.
+				[self ___emitClassBodyValueWith___: e]
+					ensure: [CallAst classBodyDynamicLocals: true]]]}]
+
+]
+
+{ #category : 'Grail-codegen helpers' }
 NameAst >> ___emitClassBodyOwnCellWith___: e [
 	"A read of the class's OWN implicit cell from a function scope written in
 	its body (___readsAsClassBodyOwnCell___), through a ClassBuildEmitter so
@@ -562,8 +649,10 @@ NameAst >> ___emitClassBodyValueWith___: e [
 	This is ___emitSmalltalkOn___:'s dispatcher for the reads
 	___readsAsClassBodyValue___ admits, in the same order, with the branches
 	that cannot fire there left out: no doit, no annotation or decorator scope,
-	no nested function scope, no locals()/vars() probe, and none of the
-	``__class__'' / ``__classdict__'' / ``super'' spellings.  The text it
+	no nested function scope, and none of the ``__class__'' /
+	``__classdict__'' / ``super'' spellings.  The locals()/vars() probe
+	(classBodyDynamicLocals) is described here too, at the place
+	___emitSmalltalkOn___: puts it (plan P3.6).  The text it
 	writes is the text those branches wrote, byte for byte (the P3 trace diff
 	proves it); each branch keeps its reason where it stands in
 	___emitSmalltalkOn___:, and this method only names it.
@@ -581,7 +670,7 @@ NameAst >> ___emitClassBodyValueWith___: e [
 		ifTrue: [^ e var: 'false'].
 	"The enclosing method's own receiver parameter."
 	((CallAst isSelfReference: id)
-		and: [(self ___boundInNestedFunction___: id) not
+		and: [(self ___namesNoReceiver___: id) not
 		and: [(self ___isEnclosingComprehensionTarget___: id) not]])
 			ifTrue: [^ e var: 'self'].
 	"A reserved-named enclosing local, under its transport identifier."
@@ -593,6 +682,10 @@ NameAst >> ___emitClassBodyValueWith___: e [
 	self isFastPathBuiltinName ifTrue: [
 		id asSymbol == #'type' ifTrue: [^ e var: 'type'].
 		^ self ___emitBuiltinFirstClassRead___: id with: e].
+	"A body that calls locals() or vars() asks the class first for a name bound
+	behind codegen's back (plan P3.6): ___emitClassBodyDynamicReadWith___:."
+	(CallAst classBodyDynamicLocals and: [CallAst inClassBodyValueEmit == true])
+		ifTrue: [^ self ___emitClassBodyDynamicReadWith___: e].
 	clsVar := CallAst ___classBeingCompiledVar___.
 	mangled := self ___mangledId___.
 	"A sibling-method ALIAS answers the original's function.  This and the
@@ -816,7 +909,7 @@ NameAst >> ___emitIRModuleFunctionReadOn___: aBuilder [
 	        @env0:ifNil: [ | ___fn___ |
 	            ___fn___ := BoundMethod receiver: (<Mod> @env0:___instance___) selector: #f.
 	            (<Mod> @env0:___instance___) @env0:dynamicInstVarAt: #'f' put: ___fn___.
-	            ___fn___])
+	            ___fn___]) @env0:___resolvedGlobal___
 
 	The slot is probed FIRST because a module-level decorator stores its
 	wrapper there; on a miss the compiled def is wrapped as a BoundMethod on
@@ -833,13 +926,16 @@ NameAst >> ___emitIRModuleFunctionReadOn___: aBuilder [
 	aBuilder atNode: self.
 	probe := aBuilder send: #dynamicInstVarAt: to: modInst value
 		with: { aBuilder obj: id asSymbol } env: 0.
-	^ aBuilder ifNilValue: probe then: [
+	"The value read goes through ___resolvedGlobal___ (#2166): a def whose
+	statement has not run holds a GrailUnboundDef, which answers the builtin
+	or raises NameError; any other value answers itself."
+	^ aBuilder send: #'___resolvedGlobal___' to: (aBuilder ifNilValue: probe then: [
 		aBuilder add: (aBuilder assign: fnLeaf
 			from: (aBuilder send: #receiver:selector: to: (aBuilder globalNamed: #BoundMethod)
 				with: { modInst value. aBuilder obj: id asSymbol })).
 		aBuilder add: (aBuilder send: #dynamicInstVarAt:put: to: modInst value
 			with: { aBuilder obj: id asSymbol. aBuilder var: fnLeaf } env: 0).
-		aBuilder add: (aBuilder var: fnLeaf)]
+		aBuilder add: (aBuilder var: fnLeaf)]) with: #() env: 0
 
 ]
 
@@ -853,6 +949,22 @@ NameAst >> ___emitIRValueOn___: aBuilder [
 
 	| kind |
 	aBuilder atNode: self.
+	"A read in the DECORATORS or DEFAULTS of a def a method-local class helper
+	builds as a value (a def in a class-body ``if'', loop, ``try'' or
+	``with''): evaluated in the class body, where CPython evaluates them, so a
+	class-body value read -- asked with the value-def window closed, which
+	otherwise marks every read under the def as the def's own (plan P3.7).
+	The text reads these through ___emitSmalltalkOn___:'s class-body branches."
+	(aBuilder classBuildEmitter notNil
+		and: [CallAst classBodyValueDefNode notNil
+		and: [CallAst classBodyValueDefNode ___valueDefHeaderContains___: self]]) ifTrue: [
+			| savedValueDef |
+			savedValueDef := CallAst classBodyValueDefNode.
+			CallAst classBodyValueDefNode: nil.
+			[self ___readsAsClassBodyValue___ ifTrue: [
+				^ aBuilder classBuildEmitter valueOf: [
+					self ___emitClassBodyValueWith___: aBuilder classBuildEmitter]]]
+				ensure: [CallAst classBodyValueDefNode: savedValueDef]].
 	"A CLASS-BODY VALUE READ in a method-local class helper built through IR
 	(plan P3.3): the class-body read the text writes, through the helper's
 	ClassBuildIREmitter -- one description, two outputs."
@@ -1172,7 +1284,9 @@ NameAst >> ___emitModuleFunctionReadWith___: e [
 	| modInstance |
 	modInstance := [e paren: [
 		e send: #'___instance___' env: 0 to: [e var: CallAst moduleClassBeingCompiled name asString]]].
-	^ e paren: [
+	"Through ___resolvedGlobal___, for a def whose statement has not run yet
+	(#2166): see ___emitIRModuleFunctionReadOn___:."
+	^ e paren: [e send: #'___resolvedGlobal___' env: 0 to: [e paren: [
 		e ifNil: [e paren: [
 				e send: #'dynamicInstVarAt:' env: 0 to: modInstance with: {[e symbol: id asString]}]]
 			env: 0
@@ -1187,7 +1301,7 @@ NameAst >> ___emitModuleFunctionReadWith___: e [
 					e send: #'dynamicInstVarAt:put:' env: 0 to: modInstance
 						with: {[e symbol: id asString]. [e var: '___fn___']}].
 				e space.
-				e var: '___fn___']]
+				e var: '___fn___']]]]
 
 ]
 
@@ -1348,7 +1462,7 @@ NameAst >> ___emitSmalltalkOn___: aStream [
 	CPython restores it after an inlined comprehension), while the target and the
 	lambda's capture of it become the block temp."
 	((CallAst isSelfReference: id)
-		and: [(self ___boundInNestedFunction___: id) not
+		and: [(self ___namesNoReceiver___: id) not
 		and: [(self ___isEnclosingComprehensionTarget___: id) not]]) ifTrue: [
 		aStream nextPutAll: 'self'.
 		^ self
@@ -1590,6 +1704,14 @@ NameAst >> ___emitSmalltalkOn___: aStream [
 	Gated on classBodyDynamicLocals, so a class body with no locals()/vars()
 	call -- every class body in the corpus but a handful -- emits exactly what
 	it did before.
+
+	A class-body value or method-decorator read in a module never reaches
+	here: ___readsAsClassBodyValue___ / ___readsAsMethodDecoratorValue___ take
+	it first, and the description they share writes the same probe
+	(___emitClassBodyDynamicReadWith___:, plan P3.6), which is how the
+	IR-built method-local class helper writes it too.  What is left for this
+	branch is a read those two do not admit, such as one in a doit or in a
+	def built as a value.
 
 	The fallback is THIS METHOD re-entered with the gate suppressed, so there is
 	one description of how a class-body name resolves rather than a copy that
@@ -1948,8 +2070,11 @@ NameAst >> ___emitSmalltalkOn___: aStream [
 					handed back the ORIGINAL compiled def as a BoundMethod
 					regardless (g.dispatch(...) inside a same-module method
 					read the stale function)."
+					"Through ___resolvedGlobal___: a def whose statement has not run
+					holds a GrailUnboundDef there (#2166), which answers the builtin
+					or raises NameError."
 					aStream
-						nextPutAll: '(((';
+						nextPutAll: '((((';
 						nextPutAll: CallAst moduleClassBeingCompiled name;
 						nextPutAll: ' @env0:___instance___) @env0:dynamicInstVarAt: #''';
 						nextPutAll: id;
@@ -1961,7 +2086,7 @@ NameAst >> ___emitSmalltalkOn___: aStream [
 						nextPutAll: CallAst moduleClassBeingCompiled name;
 						nextPutAll: ' @env0:___instance___) @env0:dynamicInstVarAt: #''';
 						nextPutAll: id;
-						nextPutAll: ''' put: ___fn___. ___fn___])'.
+						nextPutAll: ''' put: ___fn___. ___fn___]) @env0:___resolvedGlobal___)'.
 					^self
 				].
 			(self isModuleScopeName: id) ifTrue: [
@@ -2493,7 +2618,13 @@ NameAst >> ___inNestedScopeWithinClassBody___ [
 	node := parent.
 	inClauseIter := false.
 	[node notNil] whileTrue: [
-		(node isKindOf: LambdaAst) ifTrue: [^ true].
+		"A lambda's BODY is a function scope.  Its DEFAULTS are not: CPython
+		evaluates them where the lambda is written, so in a class body
+		``lambda v=label: v'' reads the class's ``label'' (#2293).  Arriving
+		through the arguments node goes on outward, as a def's defaults do
+		below."
+		((node isKindOf: LambdaAst)
+			and: [self ___defScopesName___: node enteredFrom: child]) ifTrue: [^ true].
 		"Only a class BODY ends the walk.  A class's bases, keywords and
 		decorators are evaluated in the scope around the class statement, so a
 		read in one goes on outward: ``class D[T](make_base(T))'' in a class
@@ -2666,7 +2797,7 @@ NameAst >> ___irIsSelfReceiver___ [
 	^ (ctx isKindOf: LoadAst)
 		and: [CallAst classBeingCompiled notNil
 		and: [(CallAst isSelfReference: id)
-		and: [(self ___boundInNestedFunction___: id) not
+		and: [(self ___namesNoReceiver___: id) not
 		and: [(self ___isEnclosingComprehensionTarget___: id) not]]]]
 
 ]
@@ -3095,6 +3226,20 @@ NameAst >> ___mangledId___ [
 
 ]
 
+{ #category : 'other' }
+NameAst >> ___namesNoReceiver___: aSymbol [
+	"True when aSymbol, spelled like the receiver parameter (CallAst >>
+	isSelfReference:), is nonetheless not the receiver here: a nested def or
+	lambda binds it (___boundInNestedFunction___:), or a class statement stands
+	between it and the method (___classScopeHidesReceiver___:, #2363).  Every
+	receiver fast path asks this, so the receiver READ and the receiver STORES
+	and SENDS agree on what ``self'' is."
+
+	^ (self ___boundInNestedFunction___: aSymbol)
+		or: [self ___classScopeHidesReceiver___: aSymbol]
+
+]
+
 { #category : 'Grail-code generation' }
 NameAst >> ___printSiblingFunctionOn___: aStream [
 	"A class-body read of a sibling def's name answers THE FUNCTION -- the
@@ -3183,10 +3328,16 @@ NameAst >> ___reachedThroughIterOf___: aComprehensionAst [
 NameAst >> ___readsAsClassBodyClassCell___ [
 	"Is this a read of ``__class__'' directly in a class-body value -- not in
 	a lambda or generator expression of it, not in a def emitted as a value,
-	not in a decorator or annotation scope, and not where the enclosing
-	function binds the name -- which ___emitClassBodyClassCellWith___:
-	describes?  ___emitSmalltalkOn___:'s earlier branches cannot claim such a
-	read, so it is tested first there, as the class-body value read is."
+	not in an annotation scope, not a name a method decorator's scope binds,
+	and not where the enclosing function binds the name -- which
+	___emitClassBodyClassCellWith___: describes?  ___emitSmalltalkOn___:'s
+	earlier branches cannot claim such a read, so it is tested first there, as
+	the class-body value read is.
+
+	A method DECORATOR's ``__class__'' is one too (plan P3.7b): the decorator
+	is evaluated in the class body, and the text's class-body ``__class__''
+	branch, which this description is, wrote it -- unless the class body binds
+	``__class__'' itself, which the decorator scope's own branch reads."
 
 	^ (ctx isKindOf: LoadAst)
 		and: [id asSymbol == #'__class__'
@@ -3194,7 +3345,8 @@ NameAst >> ___readsAsClassBodyClassCell___ [
 		and: [CallAst classBodyValueDefNode isNil
 		and: [CallAst moduleClassBeingCompiled notNil
 		and: [ModuleAst compilingDoitScope isNil
-		and: [CallAst classBodyDecoratorScope isNil
+		and: [(CallAst classBodyDecoratorScope isNil
+			or: [(CallAst classBodyDecoratorScope value includes: id asSymbol) not])
 		and: [(self ___declaredInEnclosingFunction___: id asSymbol) not
 		and: [self ___inFunctionScopeOfClassBody___ not
 		and: [self ___readsDoitLiveMapping___ not
@@ -3239,10 +3391,10 @@ NameAst >> ___readsAsClassBodyValue___ [
 	Not in a doit (no module class), not inside a lambda or comprehension of
 	the body (a scope of its own, which skips the class), not in a def
 	emitted as a VALUE (classBodyValueDefNode), not in a method decorator's
-	or an annotation's scope, not under a locals()/vars() probe, and not one
-	of the spellings with branches of their own (``__class__'',
-	``__classdict__'', ``super'').  Every such read keeps
-	___emitSmalltalkOn___:'s own branches."
+	or an annotation's scope, and not one of the spellings with branches of
+	their own (``__class__'', ``__classdict__'', ``super'').  Every such read
+	keeps ___emitSmalltalkOn___:'s own branches.  A body that calls locals()
+	or vars() is included: the description writes its probe (plan P3.6)."
 
 	^ (ctx isKindOf: LoadAst)
 		and: [CallAst inClassBodyValueEmit == true
@@ -3251,12 +3403,11 @@ NameAst >> ___readsAsClassBodyValue___ [
 		and: [CallAst classBodyValueDefNode isNil
 		and: [ModuleAst compilingDoitScope isNil
 		and: [CallAst classBodyDecoratorScope isNil
-		and: [CallAst classBodyDynamicLocals ~~ true
 		and: [(#(#'__class__' #'__classdict__' #'super') includes: id asSymbol) not
 		and: [self ___inNestedScopeWithinClassBody___ not
 		and: [self ___readsDoitLiveMapping___ not
 		and: [self ___readsMethodAnnotationClassScope___ not
-		and: [self ___annotationScopeClass___ isNil]]]]]]]]]]]]
+		and: [self ___annotationScopeClass___ isNil]]]]]]]]]]]
 
 ]
 
@@ -3267,11 +3418,13 @@ NameAst >> ___readsAsMethodDecoratorValue___ [
 	announced (printMethodDecoratorsOn:decorators:className:siblingNames: and
 	its marking and property-accessor siblings), the decorator is being
 	emitted, and otherwise the conditions of ___readsAsClassBodyValue___: a
-	class and a module being compiled, no doit, no def emitted as a value, no
-	locals()/vars() probe, not inside a lambda or comprehension of the
+	class and a module being compiled, no doit, no def emitted as a value,
+	not inside a lambda or comprehension of the
 	decorator, not an annotation-scope read, and not ``__class__'',
 	``__classdict__'' or ``super'', which keep ___emitSmalltalkOn___:'s own
-	branches."
+	branches -- unless the class body binds the name, which the decorator
+	scope reads off the class as it reads any other (plan P3.7b; the text's
+	decorator-scope branch, which comes before those)."
 
 	^ (ctx isKindOf: LoadAst)
 		and: [CallAst classBodyDecoratorScope notNil
@@ -3280,12 +3433,12 @@ NameAst >> ___readsAsMethodDecoratorValue___ [
 		and: [CallAst moduleClassBeingCompiled notNil
 		and: [CallAst classBodyValueDefNode isNil
 		and: [ModuleAst compilingDoitScope isNil
-		and: [CallAst classBodyDynamicLocals ~~ true
-		and: [(#(#'__class__' #'__classdict__' #'super') includes: id asSymbol) not
+		and: [((#(#'__class__' #'__classdict__' #'super') includes: id asSymbol) not
+			or: [CallAst classBodyDecoratorScope value includes: id asSymbol])
 		and: [self ___inNestedScopeWithinClassBody___ not
 		and: [self ___readsDoitLiveMapping___ not
 		and: [self ___readsMethodAnnotationClassScope___ not
-		and: [self ___annotationScopeClass___ isNil]]]]]]]]]]]]
+		and: [self ___annotationScopeClass___ isNil]]]]]]]]]]]
 
 ]
 

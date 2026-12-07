@@ -1771,6 +1771,94 @@ ModuleAst >> ___emitModuleAnnotationsOn___: aStream [
 ]
 
 { #category : 'Grail-code generation' }
+ModuleAst >> ___emitSeamChunksOn___: aStream [
+	"Write the module body's STATEMENTS onto aStream exactly as
+	printSmalltalkOn: writes them -- the PEP 649 annotate store, then each
+	statement after its ``___curPos___'' store -- but without the method's
+	header (pragma, temps, the ``___pyFile___'' stamp), and answer where each
+	piece landed: an Array of { statementOrNil. startPosition. endPosition.
+	mapStart. mapEnd }, the first for the annotate store (nil), then one per
+	statement in order.  Positions are aStream's, the map bounds count the
+	SmallIntegers of its position map (PrettyWriteStream >> positionMapSize).
+
+	For the statement seam (ModuleBodySeam, P4.1), which compiles the body as
+	several methods.  The body is emitted ONCE and the methods are cut from it,
+	so a group that has to be split is re-cut, never re-emitted: codegen has
+	side effects (def ids registered, sequence numbers drawn) that must happen
+	once per statement.
+
+	The caller declares the temps: a statement here may use the module's codegen
+	helper temps (``___t_N'', allocated at parse time into ``body variables''),
+	and each method declares those its own slice mentions."
+
+	^ self ___emitSeamChunksOn___: aStream skipping: IdentitySet new
+
+]
+
+{ #category : 'Grail-code generation' }
+ModuleAst >> ___emitSeamChunksOn___: aStream skipping: someStatements [
+	"___emitSeamChunksOn___:, except that a statement in someStatements (an
+	IdentitySet) is NOT written: P4.2 builds it through IR instead
+	(ModuleBodySeam), and a statement is emitted once, by one backend.  Its
+	chunk is EMPTY -- start = end, mapStart = mapEnd, at the stream's position
+	when its turn came -- so the chunks keep one entry per statement, in order.
+	If its IR build fails, ___emitSeamStatement___:on: writes it later."
+
+	| chunks |
+	chunks := OrderedCollection new.
+	self ___withSeamContextDo: [ | start mapStart |
+		start := aStream position.
+		mapStart := aStream positionMapSize.
+		self ___emitModuleAnnotationsOn___: aStream.
+		chunks add: { nil. start. aStream position. mapStart. aStream positionMapSize }.
+		body body do: [:each |
+			(someStatements includes: each)
+				ifTrue: [chunks add: { each. aStream position. aStream position.
+					aStream positionMapSize. aStream positionMapSize }]
+				ifFalse: [chunks add: (self ___emitSeamStatement___: each on: aStream)]]].
+	^ chunks asArray
+
+]
+
+{ #category : 'Grail-code generation' }
+ModuleAst >> ___emitSeamStatement___: aStatement on: aStream [
+	"Write one module statement as text onto aStream -- its ``___curPos___''
+	store, the statement, a newline -- and answer its chunk, { statement.
+	startPosition. endPosition. mapStart. mapEnd }.  The caller provides the
+	module body's emit context (___withSeamContextDo:)."
+
+	| start mapStart |
+	start := aStream position.
+	mapStart := aStream positionMapSize.
+	body ___emitCurPosBefore: aStatement on: aStream.
+	aStatement printSmalltalkOn: aStream.
+	aStream lf.
+	^ { aStatement. start. aStream position. mapStart. aStream positionMapSize }
+
+]
+
+{ #category : 'Grail-code generation' }
+ModuleAst >> ___emitUnboundDefMarksOn___: aStream [
+	"The module body's first statement on the text arm (printSmalltalkOn:'s
+	preamble, ModuleBodySeam >> sourceFor:chunks: for a whole-body
+	``initialize''): no top-level def name is bound until its def statement
+	runs (#2166) -- module >> ___markDefsUnbound___: and GrailUnboundDef say
+	how.  ModuleBodySeam >> installDispatcher sends the same from the IR
+	dispatcher.  Nothing for a body with no top-level def, nor for an exec()
+	or eval() body, which is no module class's."
+
+	| names |
+	names := self ___unboundDefMarkNames___.
+	names isEmpty ifTrue: [^ self].
+	aStream nextPutAll: 'self @env0:___markDefsUnbound___: #('.
+	names
+		do: [:each | aStream nextPut: $#; nextPut: $'; nextPutAll: each; nextPut: $']
+		separatedBy: [aStream space].
+	aStream nextPutAll: ').'; lf
+
+]
+
+{ #category : 'Grail-code generation' }
 ModuleAst >> ___hasFutureAnnotations___ [
 	"True when the module begins with ``from __future__ import annotations'' --
 	a future statement is legal only among the module's first statements, after
@@ -1904,6 +1992,47 @@ ModuleAst >> ___scopeAnnotations___ [
 	annotations := OrderedCollection new.
 	body ___addScopeAnnotationsTo___: annotations.
 	^ annotations
+
+]
+
+{ #category : 'Grail-code generation' }
+ModuleAst >> ___unboundDefMarkNames___ [
+	"The names the body marks unbound before its first statement
+	(___emitUnboundDefMarksOn___:, ModuleBodySeam >> installDispatcher): each
+	top-level def's, async ones too, once, in source order.  Empty outside a
+	module class's compile, and for an exec() or eval() body."
+
+	| seen out |
+	CallAst moduleClassBeingCompiled isNil ifTrue: [^ #()].
+	useTempsForBlock == true ifTrue: [^ #()].
+	ModuleAst compilingDoitScope notNil ifTrue: [^ #()].
+	seen := Set new.
+	out := OrderedCollection new.
+	(body body ifNil: [#()]) do: [:stmt |
+		((stmt isKindOf: FunctionDefAst) and: [(seen includes: stmt name asString) not])
+			ifTrue: [
+				seen add: stmt name asString.
+				out add: stmt name asString]].
+	^ out asArray
+
+]
+
+{ #category : 'Grail-code generation' }
+ModuleAst >> ___withSeamContextDo: aBlock [
+	"Evaluate aBlock in the module body's emit context, as printSmalltalkOn:
+	sets it: moduleBodyBeingCompiled, and the module's ``from __future__ import
+	annotations'' flag.  The statement seam (ModuleBodySeam) judges, emits and
+	builds statements in it -- as text or through IR, early or late -- so every
+	statement sees the context the one big method gave it."
+
+	| savedBody savedFuture |
+	savedBody := CallAst moduleBodyBeingCompiled.
+	savedFuture := CallAst futureAnnotations.
+	CallAst moduleBodyBeingCompiled: true.
+	CallAst futureAnnotations: self ___hasFutureAnnotations___.
+	^ aBlock ensure: [
+		CallAst moduleBodyBeingCompiled: savedBody.
+		CallAst futureAnnotations: savedFuture]
 
 ]
 
@@ -2234,6 +2363,7 @@ ModuleAst >> printSmalltalkOn: aStream [
 			s2 nextPutAll: '___pyFile___ := '.
 			self class emitSourceFilenameLiteralOn: s2.
 			s2 nextPutAll: '.'; lf.
+			self ___emitUnboundDefMarksOn___: s2.
 			self ___emitModuleAnnotationsOn___: s2]]
 		ensure: [
 			CallAst moduleBodyBeingCompiled: false.

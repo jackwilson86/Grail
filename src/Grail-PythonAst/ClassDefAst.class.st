@@ -259,10 +259,10 @@ ClassDefAst >> ___buildsIntoBlockTemp___ [
 	attribute, bound by the outer class's own emit, and that path already
 	declares its own block temp.
 
-	The IR arm's class helper (___irHelperSourceWithSelector___:carrying:)
-	is this same text, so it builds the same way: its own temp for the name
-	is the BINDING, a carried copy of the enclosing local when the class
-	reads it, and is assigned at the end like the def's temp would be."
+	The IR arm's class helper (___irBuildClassHelper___:carrying:pre:on:)
+	is built by the same walk, so it builds the same way: its own temp for
+	the name is the BINDING, a carried copy of the enclosing local when the
+	class reads it, and is assigned at the end like the def's temp would be."
 
 	"A class at the TOP of source compiled with no module class -- the body
 	of an exec -- is the third shape.  Its name is a bare variable of the
@@ -372,7 +372,10 @@ ClassDefAst >> ___classBodyBindsHashConditionally___ [
 ClassDefAst >> ___classBodyCanBindDynamically___ [
 	"True when this class body can bind a name that NO statement in it names --
 	that is, when it calls locals() or vars(), whose answer is a live
-	ClassBodyLocals that ``locals()['x'] = 43'' writes through.
+	ClassBodyLocals that ``locals()['x'] = 43'' writes through, or a bare
+	eval() or exec() directly in the body, which runs with that same mapping as
+	its locals (CallAst >> ___classBodyEvalExecCall___, #2341), so
+	``exec('c = 3')'' followed by ``d = c + 1'' reads 3.
 
 	It is what CallAst classBodyDynamicLocals carries, and through that what
 	decides whether a class-body name read pays for a runtime probe of the
@@ -380,17 +383,31 @@ ClassDefAst >> ___classBodyCanBindDynamically___ [
 	static resolution is exact for a body whose bindings are all statements, so
 	the probe would be pure cost everywhere else.
 
-	The evidence is the scope's MENTION set rather than a walk for the call, so
-	it over-approximates: a nested method's own locals() call is accumulated
-	outward into the class body's reads and trips this too.  That direction is
-	deliberate.  Over-triggering costs one nil probe per class-body read and
-	changes no answer; under-triggering would silently lose a binding."
+	The evidence for locals() and vars() is the scope's MENTION set rather than
+	a walk for the call, so it over-approximates: a nested method's own
+	locals() call is accumulated outward into the class body's reads and trips
+	this too.  That direction is deliberate.  Over-triggering costs one nil
+	probe per class-body read and changes no answer; under-triggering would
+	silently lose a binding.  eval and exec are far commoner in methods than
+	locals() is, so for them the mention only gates a walk for a bare call
+	whose scope is this body."
 
 	| reads |
 	body ifNil: [^ false].
 	reads := body reads.
 	reads ifNil: [^ false].
-	^ (reads includes: #'locals') or: [reads includes: #'vars']
+	((reads includes: #'locals') or: [reads includes: #'vars']) ifTrue: [^ true].
+	((reads includes: #'eval') or: [reads includes: #'exec']) ifFalse: [^ false].
+	body ___descendantsDo___: [:n |
+		((n isKindOf: CallAst)
+			and: [(n function isKindOf: NameAst)
+			and: [(#(#'eval' #'exec') includes: n function id asSymbol)
+			and: [n arguments size = 1
+			and: [n keywords isEmpty
+			and: [n ___frameScope___ == self
+			and: [n ___enclosingComprehensionTargetNames___ isEmpty]]]]]])
+				ifTrue: [^ true]].
+	^ false
 
 ]
 
@@ -848,7 +865,11 @@ ClassDefAst >> ___classBodyOrderedRuntimeStatements___ [
 	    test_listcomps' test_explicit_global once already)
 	  * an assignment through a SUBSCRIPT (``locals()['x'] = 43; y = x'', and
 	    ``d = {}; d['a'] = 1; k = d['a']'' -- both statements Grail dropped
-	    entirely, leaving the write undone and no error anywhere)
+	    entirely, leaving the write undone and no error anywhere), and every
+	    other assignment the attribute pairs cannot express: through an
+	    attribute, a chain with a target that is not a name, a starred or
+	    mixed unpack, an augmented store through an attribute or subscript
+	    (___isClassBodyRuntimeStatement___:, #2304, #2340)
 	  * ``del x'', which unbinds a name a later attribute may read
 	  * an assignment to a name the body declared ``nonlocal''.  It writes the
 	    ENCLOSING function's binding, and a later attribute may read it:
@@ -880,27 +901,27 @@ ClassDefAst >> ___classBodyOrderedRuntimeStatements___ [
 	  * ``f.attr = value'' on a sibling def (___methodAttributeAssigns___),
 	    which a later statement reads back off the function: ``f.mark = 1;
 	    seen = f.mark'' raised AttributeError while the store waited for the
-	    body to finish (emitMethodAttributeAssign:on:).
+	    body to finish (emitMethodAttributeAssign:on:).  It is a runtime
+	    statement like any other attribute store; only its emit differs.
+	  * ``Inner.x = 1'' on a nested class.  That one ran in a pass of its own
+	    after the body, once the nested classes it mutates were built, so a
+	    later ``seen = Inner.x'' read nothing.  A nested class is built at its
+	    own position now (___isClassBodyNamespaceBinding___:), so the store
+	    joins the others.
 
 	CPython executes a class body top to bottom, once, so source order is not a
-	refinement here but the algorithm.  The remaining pass that does NOT join
-	this one is ___isClassBodyAttributeAssign___:, which requires an ATTRIBUTE
-	target (``Inner.x = 1'') and must keep running after the nested classes it
-	mutates are built."
+	refinement here but the algorithm."
 
-	| result methodAttributeAssigns |
+	| result |
 	result := OrderedCollection new.
 	body ifNil: [^ result].
-	methodAttributeAssigns := self ___methodAttributeAssigns___.
 	body body doWithIndex: [:stmt :pos |
 		((self ___classBodyGlobalTargetNames___: stmt) isEmpty not
 			or: [(self ___classBodyNonlocalTargetNames___: stmt) isEmpty not
-			or: [(self ___isClassBodySubscriptAssign___: stmt)
 			or: [(self ___isClassBodyDeleteStatement___: stmt)
 			or: [(stmt isKindOf: IfAst)
 			or: [(self ___isClassBodyNamespaceBinding___: stmt)
-			or: [(self ___isClassBodyRuntimeStatement___: stmt)
-			or: [methodAttributeAssigns includesIdentical: stmt]]]]]]])
+			or: [self ___isClassBodyRuntimeStatement___: stmt]]]]])
 				ifTrue: [result add: pos -> stmt]].
 	^ result
 
@@ -908,8 +929,8 @@ ClassDefAst >> ___classBodyOrderedRuntimeStatements___ [
 
 { #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___classBodyOuterBindingUnreachableNames___: localNames [
-	"The class-body ``global'' / ``nonlocal'' names the compiled-text helper
-	cannot reach, which is what the refusal is actually about.
+	"The class-body ``global'' / ``nonlocal'' names the method-local class
+	helper cannot reach, which is what the refusal is actually about.
 
 	Reachable, and so NOT answered here:
 
@@ -943,9 +964,12 @@ ClassDefAst >> ___classBodyOuterBindingUnreachableNames___: localNames [
 ClassDefAst >> ___classBodyWalrusNames___ [
 	"Every name a walrus binds directly in this class body, as an IdentitySet.
 
-	``Directly'' is the whole point: the walk stops at a nested def, lambda or
-	class, because a walrus inside one of those binds in THAT scope and has an
-	ordinary Smalltalk temp waiting for it.  A walrus inside a COMPREHENSION in
+	``Directly'' is the whole point: the walk stops at a nested def's,
+	lambda's or class's body, because a walrus inside one of those binds
+	in THAT scope and has an ordinary Smalltalk temp waiting for it.  It goes on
+	into a def's decorators and defaults and a lambda's defaults, which the
+	class body evaluates: ``g = lambda v=(w := label): v'' binds ``w'' here
+	(#2345).  A walrus inside a COMPREHENSION in
 	a class body is a SyntaxError in CPython and NamedExprAst raises it, so
 	whether this collects the name is immaterial.
 
@@ -1067,14 +1091,18 @@ ClassDefAst >> ___collectClassBodyWalrusNamesIn___: aNode into: names [
 		((aNode isKindOf: Collection) and: [(aNode isKindOf: CharacterCollection) not])
 			ifTrue: [aNode do: [:each | self ___collectClassBodyWalrusNamesIn___: each into: names]].
 		^ self].
-	((aNode isKindOf: FunctionDefAst)
-		or: [(aNode isKindOf: LambdaAst) or: [aNode isKindOf: ClassDefAst]])
-			ifTrue: [^ self].
 	((aNode isKindOf: NamedExprAst) and: [aNode target isKindOf: NameAst])
 		ifTrue: [names add: aNode target id asSymbol].
+	"A def's, lambda's or nested class's BODY is its own scope; the rest of it
+	-- decorators, defaults, bases, keywords -- is evaluated here.  (A walrus in
+	an annotation is a SyntaxError.)"
 	aNode class allInstVarNames doWithIndex: [:ivarName :i |
-		ivarName == #'parent' ifFalse: [
-			self ___collectClassBodyWalrusNamesIn___: (aNode instVarAt: i) into: names]].
+		| v |
+		v := aNode instVarAt: i.
+		(ivarName == #'parent'
+			or: [(aNode ___functionBodyHolds___: v)
+			or: [(aNode isKindOf: ClassDefAst) and: [v == aNode body]]]) ifFalse: [
+				self ___collectClassBodyWalrusNamesIn___: v into: names]].
 
 ]
 
@@ -1370,7 +1398,7 @@ ClassDefAst >> ___emitBuiltinsInstanceOn___: e [
 { #category : 'Grail-Class Compilation' }
 ClassDefAst >> ___emitCarriedNonlocalWriteBack___: targets on: e [
 	"Push a class-body ``nonlocal x'' write out to the ENCLOSING frame when the
-	class emit is travelling as cut 78's compiled-text helper.
+	class emit is travelling as a method-local class helper (cut 78).
 
 	Nothing to do on the text path: there the statement was printed into the
 	enclosing scope itself, so ``x := ...'' already wrote the right temp, the
@@ -1406,7 +1434,7 @@ ClassDefAst >> ___emitCellReaderFor___: aSymbol on: e [
 
 	Normally the enclosing scope's identifier for it (the text's own answer,
 	``[x]'', a block over the enclosing method's temp).  While a method-local
-	class's emit is being generated as cut 78's compiled-text helper, the
+	class's emit is being generated as its helper (cut 78), the
 	enclosing method's temp is not in scope there at all: the helper is handed
 	the enclosing frame's own reader BLOCK as an argument, so the cell's body
 	CALLS it -- ``[___irCell_1___ @env0:value]'' -- which keeps the read
@@ -1431,7 +1459,7 @@ ClassDefAst >> ___emitCellSetterFor___: aSymbol on: e [
 	same reason.
 
 	Normally ``x := ___cellSetVal___'', an assignment to the enclosing method's
-	own temp.  Inside a method-local class's compiled-text helper that spelling
+	own temp.  Inside a method-local class's helper that spelling
 	COMPILES AND IS WRONG, which is what made this worth a cut rather than a
 	one-line fix: the helper declares a temp of that name and seeds it from the
 	reader block, so the assignment writes the helper's local COPY and the
@@ -1640,6 +1668,349 @@ ClassDefAst >> ___emitImportlibOn___: e [
 ]
 
 { #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___emitIRCallerClassCellsOn___: aBuilder class: clsLeaf carried: carried names: aPair [
+	"The closure cells' POST-DECORATOR emit for a method-local class whose
+	decorators this method's caller applied (#2387): the third of
+	___emitClosureCellStoresOn:className:saved:savedWrite:'s calls, made after
+	the decorators as the walk makes it, and with the same values, on the
+	DECORATED class held in clsLeaf.  aPair is { captured names. written
+	names } as the walk left them (ClassBuildIREmitter >> callerCellNames).
+
+	Each value is what the text's cell is, spelled in the ENCLOSING frame,
+	where the captured locals are the frame's own: a carried local's reader
+	and setter blocks, as the helper's arguments are built
+	(___irCarriedReaderBlockFor___:on:); ``[self]'' for the enclosing
+	method's receiver; and, for the class's own name, the decorated class
+	(___irConstantBlockOf___:on:).
+
+	A capture reached past an intervening class is forwarded through the
+	enclosing class's own cell, as the text forwards it (and the helper's
+	first emit already registered it there)."
+
+	| caps writes |
+	aPair isNil ifTrue: [^ self].
+	caps := (aPair at: 1) ifNil: [#()].
+	writes := (aPair at: 2) ifNil: [#()].
+	caps do: [:cap |
+		| value |
+		value := cap asString = name asString
+			ifTrue: [self ___irConstantBlockOf___: clsLeaf on: aBuilder]
+			ifFalse: [
+				((self ___headerLocalBeyondClass___: cap asSymbol)
+					and: [CallAst classCapturedNames notNil])
+					ifTrue: [
+						CallAst classCapturedNames add: cap asSymbol.
+						aBuilder inBlockDo: [
+							aBuilder add: (aBuilder
+								send: #'___classCell___:'
+								to: aBuilder selfNode
+								with: { aBuilder obj: ('___cell_' , cap asString , '___') asSymbol }
+								env: 1)]]
+					ifFalse: [
+						(self ___enclosingScopeIdentifierFor___: cap asSymbol) = 'self'
+							ifTrue: [aBuilder inBlockDo: [aBuilder add: aBuilder selfNode]]
+							ifFalse: [
+								self
+									___irCarriedReaderBlockFor___: (self ___irCarriedNamed___: cap in: carried)
+									on: aBuilder]]].
+		aBuilder add: (self
+			___irCellStore___: '___cell_' , cap asString , '___'
+			of: clsLeaf
+			value: value
+			on: aBuilder)].
+	writes do: [:cap |
+		| value |
+		value := ((self ___headerLocalBeyondClass___: cap asSymbol)
+				and: [CallAst classCapturedWriteNames notNil])
+			ifTrue: [
+				CallAst classCapturedWriteNames add: cap asSymbol.
+				aBuilder blockWithArg: #'___cellSetVal___' do: [:vLeaf |
+					aBuilder add: (aBuilder
+						send: #'value:'
+						to: (aBuilder
+							send: #'___classCellSetter___:'
+							to: aBuilder selfNode
+							with: { aBuilder obj: ('___cellSetter_' , cap asString , '___') asSymbol }
+							env: 1)
+						with: { aBuilder var: vLeaf }
+						env: 0)]]
+			ifFalse: [
+				self
+					___irCarriedSetterBlockFor___: (self ___irCarriedNamed___: cap in: carried)
+					on: aBuilder].
+		aBuilder add: (self
+			___irCellStore___: '___cellSetter_' , cap asString , '___'
+			of: clsLeaf
+			value: value
+			on: aBuilder)]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___emitIRCallerDecorationOf___: aCall values: decoValues carried: carried cells: aPair toModule: toModule on: aBuilder [
+	"The rest of a DECORATED method-local class statement, after the helper
+	send aCall: the decorators applied HERE, in the enclosing frame, bottom-up,
+	each at its own line; then the closure cells' post-decorator emit; then the
+	binding (#2387).
+
+	CPython applies a class decorator from the frame the class statement runs
+	in, after the class body's frame has returned.  Applied in the helper --
+	which IS that class-body frame -- ``sys._getframe(1)'' in the decorator was
+	a frame named for the class, the enclosing def reported its ``class'' line
+	while the decorator ran, and a traceback through a raising decorator had one
+	frame too many.  So the helper answers the UNDECORATED class
+	(ClassBuildIREmitter >> leavesDecoratorsToCaller), and this method makes
+	what followed the decorators in the walk:
+
+	    ___irClassDecorated___ := d1 value: {d2 value: {self ___irClassDef_<n>_C___: ...} value: nil} value: nil.
+	    <the closure cells, stored again on the decorated class>
+	    C := ___irClassDecorated___
+
+	The decorators' VALUES are evaluated before the helper's arguments
+	(___emitIRStatementOn___:), and a receiver is evaluated before its
+	arguments, so the one expression keeps CPython's order: every decorator,
+	the bases and keywords, the class, then the applications, innermost first.
+	The binding comes last, so a decorator that raises leaves the name as it
+	was (#1696), and a ``global''-declared name is bound in the module by the
+	same store the walk makes.
+
+	THE SELF-NAME CELL (#1715) is the one cell the decorators change.  The
+	text's is ``[C]'' over the variable the decorators reassign, so a method
+	reading the class's name sees the decorated class once they have run, even
+	a method of the undecorated class when a decorator answers another object.
+	The helper's cell reads the HELPER's variable, which keeps the undecorated
+	class, so when the methods read the name the undecorated class's cell is
+	re-pointed at the decorated one here (``___irClassUndecorated___''),
+	guarded as the class-cell bind is: a metaclass may have answered something
+	that is not a class."
+
+	| caps selfCaptured clsLeaf undLeaf inner |
+	caps := aPair isNil ifTrue: [#()] ifFalse: [(aPair at: 1) ifNil: [#()]].
+	selfCaptured := caps anySatisfy: [:c | c asString = name asString].
+	clsLeaf := self ___irTempLeaf___: #'___irClassDecorated___' on: aBuilder.
+	inner := aCall.
+	selfCaptured ifTrue: [
+		undLeaf := self ___irTempLeaf___: #'___irClassUndecorated___' on: aBuilder.
+		inner := aBuilder assign: undLeaf from: aCall].
+	aBuilder add: (aBuilder
+		assign: clsLeaf
+		from: (self ___irApplyDecorators___: decoValues to: inner on: aBuilder)).
+	"What follows the decorators is the class statement's own machinery, at
+	the ``class'' line with no map entry, as the helper send is."
+	aBuilder at: self beginPosition.
+	selfCaptured ifTrue: [
+		aBuilder
+			if: (aBuilder send: #isBehavior to: (aBuilder var: undLeaf) with: #() env: 0)
+			then: [
+				aBuilder add: (self
+					___irCellStore___: '___cell_' , name asString , '___'
+					of: undLeaf
+					value: (self ___irConstantBlockOf___: clsLeaf on: aBuilder)
+					on: aBuilder)]].
+	self ___emitIRCallerClassCellsOn___: aBuilder class: clsLeaf carried: carried names: aPair.
+	toModule
+		ifTrue: [
+			aBuilder add: (aBuilder
+				send: #'dynamicInstVarAt:put:'
+				to: (self ___emitIRModuleReceiverOn___: aBuilder)
+				with: { aBuilder obj: name asSymbol. aBuilder var: clsLeaf }
+				env: 0)]
+		ifFalse: [
+			aBuilder add: (aBuilder
+				assign: (aBuilder leafFor: (self ___manglePrivate___: name) asSymbol)
+				from: (aBuilder var: clsLeaf))].
+	^ self
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___emitIRClassBodyRuntimeClassOn___: aBuilder [
+	"A class a class-body loop, ``try'' or ``with'' binds, in a method-local
+	class helper built through IR (plan P3.7): built into a block temp of its
+	name by a helper of its own (___emitIRNestedClassWith___:, through the
+	helper's class build emitter) and stored on the enclosing class through
+	the definitional store -- emitClassBodyIfBranch:on:'s nested-class shape,
+	with the runtime class cleared as the text clears it."
+
+	| e outer saved |
+	e := aBuilder classBuildEmitter.
+	outer := self ___directlyEnclosingClassDef___.
+	saved := CallAst classBodyRuntimeClass.
+	CallAst classBodyRuntimeClass: nil.
+	[e openValueBlockLine: {self ___stVarName___}.
+	e statementNode: self.
+	e newline.
+	outer ___emitDefinitionalStore___: (self ___manglePrivate___: name) asString
+		with: [e var: self ___stVarName___] on: e.
+	e closeValueBlockLine]
+		ensure: [CallAst classBodyRuntimeClass: saved].
+	^ self
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___emitIRModuleClassStatementOn___: aBuilder [
+	"A MODULE-LEVEL class statement as a statement of an IR helper of the
+	module body's seam (P4.4b): the text's inline class build, with the build
+	itself -- mint, body, metaclass, __init_subclass__, class keywords -- in a
+	helper method of its own, ``___irClassDef_<n>_<C>___'', which is CPython's
+	class-body frame (#2348), and the rest here:
+
+	    ___irModuleClass___ := ___importlib___ ___canonicalClassProbe___: 'mod' name: 'C'.
+	    ___irModuleClass___ == nil ifTrue: [
+	        ___irModuleClass___ := d1 value: {d2 value: {self ___irClassDef_<n>_C___: {bases. keywords}} value: nil} value: nil.
+	        ___irModuleClass___ ___grailEndClassBuild___.
+	        ___importlib___ ___canonicalClassRegister___: 'mod' name: 'C' value: ___irModuleClass___].
+	    ___importlib___ ___resetClassAttrOverlay___: ___irModuleClass___.
+	    [___irModuleClass___ ___grailSeedTransientClassAttrs___.]
+	    self dynamicInstVarAt: #C put: ___irModuleClass___
+
+	THE PROBE COMES FIRST, and the header is evaluated only inside its guard
+	(decision D1): a warm import that binds a committed class evaluates
+	nothing of the statement and builds nothing, as the text's inline build
+	does -- re-running a decorator such as @dataclass on the reused class
+	would corrupt it.  On a miss the header is evaluated in CPython's
+	__build_class__ order, in the module frame: every decorator top to bottom
+	(the receivers of the applications), then the bases and keywords (the
+	helper's argument), then the class, then the applications, innermost
+	first, each stamped at its decorator's line (#2387, P4.4p).
+
+	The end-of-build mark and the register follow the decorators, as in the
+	text: the register records the DECORATED object a warm probe binds.  The
+	overlay reset and the binding run on both paths, after the guard.  The
+	binding is the statement's (decision D2): the helper answers the class.
+
+	The text arm (GRAIL_IR_CODEGEN=0) keeps the inline build, unchanged."
+
+	| clsLeaf importlibNode modName cells sel src preNodes preValues decoValues call |
+	clsLeaf := self ___irTempLeaf___: #'___irModuleClass___' on: aBuilder.
+	modName := self ___enclosingModuleName___.
+	importlibNode := [aBuilder globalNamed: #'___importlib___'].
+	"The probe, the guard and what follows the decorators are the statement's
+	machinery: at the ``class'' line with no map entry, as a method-local
+	class's helper send is (___emitIRStatementOn___:)."
+	aBuilder at: self beginPosition.
+	aBuilder add: (aBuilder
+		assign: clsLeaf
+		from: (aBuilder
+			send: #'___canonicalClassProbe___:name:'
+			to: importlibNode value
+			with: { aBuilder obj: modName. aBuilder obj: name asString }
+			env: 0)).
+	aBuilder
+		if: (aBuilder send: #'==' to: (aBuilder var: clsLeaf) with: { aBuilder nilLit } env: 0)
+		then: [
+			preNodes := self ___irHelperPreNodes___.
+			preValues := OrderedCollection new.
+			decoValues := OrderedCollection new.
+			self ___irHeaderNodesDo___: [:n | | v |
+				v := n ___emitIRValueOn___: aBuilder.
+				(self ___irIsDecoratorNode___: n)
+					ifTrue: [decoValues add: v]
+					ifFalse: [preValues add: v]].
+			sel := self ___irModuleHelperSelector___.
+			src := self ___irBuildClassHelper___: sel carrying: #() pre: preNodes
+				on: aBuilder nested: false module: true.
+			"A module-level class captures no enclosing local, so the walk leaves
+			no closure cell for the caller to store again after the decorators.
+			One it did leave would be a cell nothing here can fill: refused, as
+			an invariant failure, rather than built wrong."
+			cells := src classBuildEmitter callerCellNames.
+			(cells notNil and: [cells anySatisfy: [:names | names notNil and: [names notEmpty]]])
+				ifTrue: [
+					Error signal: 'IR module class helper for ' , name asString
+						, ' left closure cells for its caller: ' , cells printString].
+			aBuilder ___irNoteClassHelper___: sel source: src classSide: false.
+			aBuilder at: self beginPosition.
+			call := aBuilder ___irNoteClassHelperSend___:
+				(aBuilder
+					send: sel
+					to: aBuilder selfNode
+					with: (preNodes isEmpty
+						ifTrue: [#()]
+						ifFalse: [{ aBuilder arrayOf: preValues asArray }])
+					env: 1)
+				selector: sel.
+			aBuilder add: (aBuilder
+				assign: clsLeaf
+				from: (self ___irApplyDecorators___: decoValues to: call on: aBuilder)).
+			aBuilder at: self beginPosition.
+			aBuilder add: (aBuilder
+				send: #'___grailEndClassBuild___' to: (aBuilder var: clsLeaf) with: #() env: 1).
+			aBuilder add: (aBuilder
+				send: #'___canonicalClassRegister___:name:value:'
+				to: importlibNode value
+				with: { aBuilder obj: modName. aBuilder obj: name asString. aBuilder var: clsLeaf }
+				env: 0)].
+	aBuilder at: self beginPosition.
+	aBuilder add: (aBuilder
+		send: #'___resetClassAttrOverlay___:'
+		to: importlibNode value
+		with: { aBuilder var: clsLeaf }
+		env: 0).
+	self transientValueAst notNil ifTrue: [
+		aBuilder add: (aBuilder
+			send: #'___grailSeedTransientClassAttrs___' to: (aBuilder var: clsLeaf) with: #() env: 1)].
+	aBuilder add: (aBuilder
+		send: #'dynamicInstVarAt:put:'
+		to: (self ___emitIRModuleReceiverOn___: aBuilder)
+		with: { aBuilder obj: name asSymbol. aBuilder var: clsLeaf }
+		env: 0).
+	^ self
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___emitIRNestedCallerDecorationOf___: aCall values: decoValues cells: aPair with: e [
+	"___emitIRCallerDecorationOf___:..., for a decorated class nested in the
+	body of a class whose helper is being built through the emitter e: the
+	nested class's decorators are applied HERE, in the OUTER class's helper --
+	its class-body frame, which is where CPython applies them -- and not in
+	the nested class's own helper (#2387).  Then the nested class's closure
+	cells are stored again on the decorated class by the walk's own
+	___emitClosureCellStoresOn:className:saved:savedWrite:, through e: the
+	nested class carries the outer helper's captures in the outer helper's
+	order, so the reader and setter blocks the walk writes here are the ones
+	it would have written in the nested helper.  The class's own variable is
+	the outer helper's block temp emitNestedClass:on: opened for it, which the
+	enclosing emit binds."
+
+	| builder caps writes selfCaptured clsName undLeaf inner savedCaps savedWrites |
+	builder := e builder.
+	clsName := self ___stVarName___.
+	caps := aPair isNil ifTrue: [#()] ifFalse: [(aPair at: 1) ifNil: [#()]].
+	writes := aPair isNil ifTrue: [#()] ifFalse: [(aPair at: 2) ifNil: [#()]].
+	selfCaptured := caps anySatisfy: [:c | c asString = name asString].
+	inner := aCall.
+	selfCaptured ifTrue: [
+		undLeaf := self ___irTempLeaf___: #'___irClassUndecorated___' on: builder.
+		inner := builder assign: undLeaf from: aCall].
+	e statement: [
+		e assign: clsName from: [
+			self ___irApplyDecoratorsFrom___: 1 values: decoValues to: inner with: e]].
+	selfCaptured ifTrue: [
+		e
+			ifTrue: [e paren: [e send: #isBehavior env: 0 to: [e node: (builder var: undLeaf)]]]
+			inline: [
+				e send: #'___pyAttrStore___:put:' env: 1 to: [e node: (builder var: undLeaf)]
+					with: {[e symbol: '___cell_' , name asString , '___']. [e block: [e var: clsName]]}]].
+	savedCaps := CallAst classCapturedNames.
+	savedWrites := CallAst classCapturedWriteNames.
+	CallAst classCapturedNames: (IdentitySet withAll: caps).
+	CallAst classCapturedWriteNames: (IdentitySet withAll: writes).
+	[self
+		___emitClosureCellStoresOn: e
+		className: clsName
+		saved: savedCaps
+		savedWrite: savedWrites]
+		ensure: [
+			CallAst classCapturedNames: savedCaps.
+			CallAst classCapturedWriteNames: savedWrites].
+	^ self
+
+]
+
+{ #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___emitIRNestedClassWith___: e [
 	"Build this class -- nested DIRECTLY in the body of a class whose helper is
 	being built through IR, the emitter e (plan P3.4) -- through a helper of
@@ -1659,7 +2030,9 @@ ClassDefAst >> ___emitIRNestedClassWith___: e [
 	  * its HEADER -- decorators, bases, keywords -- is evaluated HERE, in the
 	    outer class body, in CPython's __build_class__ order, through the
 	    outer emitter (expressionNode:), so a name in it is a class-body read
-	    of the OUTER class, which is where CPython evaluates it;
+	    of the OUTER class, which is where CPython evaluates it -- and the
+	    decorators are APPLIED here too, in the outer class's frame, as
+	    CPython applies them (#2387);
 	  * it carries the OUTER helper's captures, handed straight through
 	    (its ``___irCaptured___'' and ``___irSetters___'' arguments): a class
 	    body does not see an enclosing class body's names, so what the nested
@@ -1671,12 +2044,20 @@ ClassDefAst >> ___emitIRNestedClassWith___: e [
 	method runs on, and a copy of the method onto another class generates it
 	there the same way (___irGenerateHelper___:for:, recursively)."
 
-	| builder carriedNames preNodes preValues sel hb args |
+	| builder carriedNames preNodes preValues decoValues sel hb args call |
 	builder := e builder.
 	carriedNames := e carried.
-	preNodes := self ___irHeaderNodes___.
+	"The decorators stay here, where they are applied (#2387,
+	___emitIRNestedCallerDecorationOf___:values:cells:with:); the bases and
+	keywords go to the helper."
+	preNodes := self ___irHelperPreNodes___.
 	preValues := OrderedCollection new.
-	self ___irHeaderNodesDo___: [:n | preValues add: (e valueOf: [e expressionNode: n])].
+	decoValues := OrderedCollection new.
+	self ___irHeaderNodesDo___: [:n | | v |
+		v := e valueOf: [e expressionNode: n].
+		(self ___irIsDecoratorNode___: n)
+			ifTrue: [decoValues add: v]
+			ifFalse: [preValues add: v]].
 	sel := self ___irHelperSelector___: carriedNames pre: preNodes notEmpty.
 	hb := self ___irBuildClassHelper___: sel carrying: carriedNames pre: preNodes
 		on: builder nested: true.
@@ -1689,62 +2070,80 @@ ClassDefAst >> ___emitIRNestedClassWith___: e [
 	(___emitIRStatementOn___:): the outer frame reports that line while the
 	nested body runs."
 	builder at: self beginPosition.
-	e statement: [
-		e assign: self ___stVarName___ from: [
-			e node: (builder ___irNoteClassHelperSend___:
-				(builder send: sel to: builder selfNode with: args env: 1)
-				selector: sel)]]
+	call := builder ___irNoteClassHelperSend___:
+		(builder send: sel to: builder selfNode with: args env: 1)
+		selector: sel.
+	decoValues isEmpty ifFalse: [
+		^ self ___emitIRNestedCallerDecorationOf___: call values: decoValues
+			cells: hb classBuildEmitter callerCellNames with: e].
+	e statement: [e assign: self ___stVarName___ from: [e node: call]]
 
 ]
 
 { #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___emitIRStatementOn___: aBuilder [
-	"``<C> := self ___irClassDef_<n>_<C>___'' -- see
-	___irEligibleStatementLocals___: for why the class emit travels as a
-	compiled-text helper rather than as transcribed IR nodes.
+	"``<C> := self ___irClassDef_<n>_<C>___:'' -- the class statement as a
+	send of a helper method of its own, which is CPython's class-body frame
+	(___irBuildClassHelper___:carrying:pre:on:).  A decorated class's helper
+	answers it undecorated, and the decorators are applied here, in the
+	enclosing frame (#2387, ___emitIRCallerDecorationOf___:...).
 
-	The helper's SOURCE is generated HERE, while the compile context is exactly
-	the one the text would have generated the class under.  Where it is
-	INSTALLED is the builder's decision (___irNoteClassHelper___:source:): on
-	the target class now for an ordinary build, and once per class at
-	regeneration time for a SHARED build, whose targetClass at this point is
-	importlib's stand-in rather than any class the method will run on.  A
-	compile failure raises, which the seam's handler turns into a fallback to
-	the whole method's text."
+	The helper is BUILT HERE, through IR, while the compile context is exactly
+	the one the class is emitted under.  Where it is INSTALLED is the builder's
+	decision (___irNoteClassHelper___:source:): on the target class now for an
+	ordinary build, and once per class at regeneration time for a SHARED
+	build, whose targetClass at this point is importlib's stand-in rather than
+	any class the method will run on.  A build failure raises, which the
+	seam's handler turns into a fallback to the whole method's text.
 
-	| sel src carried args routesToModule textReason preNodes preValues |
-	"ASK THE ROUTING QUESTION FIRST.  ___irHelperSourceWithSelector___:carrying:
-	below GENERATES THE CLASS BODY'S TEXT, which walks into the class's own
-	scope, and the answer differs on the two sides of that call: eligibility
-	asked it before and got ``module'', this emit asked it after and got
-	``local'', so the method assigned a temp while every read of the name went
-	to the module instance -- NameError under the flag, correct on text."
+	There is no compiled-text helper any more (plan P3.7c): a class the IR
+	helper cannot build refuses its enclosing def
+	(___irMethodLocalClassReason___:), so the def is compiled from text,
+	class and all, as on the text arm."
+
+	| sel src carried args routesToModule helperReason preNodes preValues decoValues call |
+	"A class a class-body loop, ``try'' or ``with'' binds (plan P3.7): built as
+	the class-body ``if'' builds one, and stored on the class."
+	self ___inClassBodyRuntimeScope___
+		ifTrue: [^ self ___emitIRClassBodyRuntimeClassOn___: aBuilder].
+	"A class at the top of a module body, built by the module body's seam
+	(P4.4b): the statement holds the canonical-class guard and the binding."
+	(self isModuleLevelClassDef and: [self isModuleScopeClassDef])
+		ifTrue: [^ self ___emitIRModuleClassStatementOn___: aBuilder].
+	"ASK THE ROUTING QUESTION FIRST.  ___irBuildClassHelper___:carrying:pre:on:
+	below WALKS THE CLASS BODY, into the class's own scope, and the answer
+	differs on the two sides of that call: eligibility asked it before and got
+	``module'', this emit asked it after and got ``local'', so the method
+	assigned a temp while every read of the name went to the module instance
+	-- NameError under the flag, correct on text."
 	routesToModule := self ___nameStoreRoutesToModule___: (self ___manglePrivate___: name) asSymbol.
 	carried := self ___irCarriedCaptureNames___: (aBuilder localNameSet).
-	"THE HELPER IS BUILT THROUGH IR when the backend can build it (P3.2), and
-	compiled from its text otherwise -- the per-class fallback, with the reason
-	as a census row."
-	textReason := self ___irClassHelperTextReason___: aBuilder localNameSet.
-	textReason isNil
-		ifTrue: [
-			"THE HEADER IS EVALUATED HERE, in the enclosing frame and before the
-			helper is built, in CPython's __build_class__ order: decorators,
-			bases, keywords.  Before the build, for the reason the routing
-			question above is asked first -- the build walks into the class's
-			own scope -- and it is the ENCLOSING scope these expressions read."
-			preNodes := self ___irHeaderNodes___.
-			preValues := OrderedCollection new.
-			self ___irHeaderNodesDo___: [:n | preValues add: (n ___emitIRValueOn___: aBuilder)].
-			preValues := preValues asArray.
-			sel := self ___irHelperSelector___: carried pre: preNodes notEmpty.
-			src := self ___irBuildClassHelper___: sel carrying: carried pre: preNodes on: aBuilder]
-		ifFalse: [
-			importlib ___irCensusOn___ ifTrue: [
-				importlib ___irCensusNote___: ('th:text:' , textReason) asSymbol
-					module: importlib ___irCensusModuleName___ def: name asString count: 1].
-			preNodes := #().
-			sel := self ___irHelperSelector___: carried.
-			src := self ___irHelperSourceWithSelector___: sel carrying: carried].
+	"Eligibility refused every class the IR helper cannot build
+	(___irMethodLocalClassReason___:), so a reason HERE means the two drifted
+	apart -- some compile-context state differs between eligibility and this
+	emit.  It raises, which is a counted fallback of the whole def to text
+	(and a SystemError under GRAIL_IR_STRICT), never a silent text build."
+	helperReason := self ___irClassHelperReason___: aBuilder localNameSet.
+	helperReason isNil ifFalse: [
+		Error signal: 'IR class helper for ' , name asString
+			, ' refused at emit after eligibility admitted it: ' , helperReason].
+	"THE HEADER IS EVALUATED HERE, in the enclosing frame and before the helper
+	is built, in CPython's __build_class__ order: decorators, bases, keywords.
+	Before the build, for the reason the routing question above is asked first
+	-- the build walks into the class's own scope -- and it is the ENCLOSING
+	scope these expressions read.  The bases and keywords go to the helper; the
+	decorators stay here, where they are applied (#2387, below)."
+	preNodes := self ___irHelperPreNodes___.
+	preValues := OrderedCollection new.
+	decoValues := OrderedCollection new.
+	self ___irHeaderNodesDo___: [:n | | v |
+		v := n ___emitIRValueOn___: aBuilder.
+		(self ___irIsDecoratorNode___: n)
+			ifTrue: [decoValues add: v]
+			ifFalse: [preValues add: v]].
+	preValues := preValues asArray.
+	sel := self ___irHelperSelector___: carried pre: preNodes notEmpty.
+	src := self ___irBuildClassHelper___: sel carrying: carried pre: preNodes on: aBuilder.
 	aBuilder ___irNoteClassHelper___: sel source: src
 		classSide: self ___irRunsWithClassReceiver___.
 	"``at:'', not ``atNode:'': the OFFSET (so the frame reports the ``class''
@@ -1762,42 +2161,29 @@ ClassDefAst >> ___emitIRStatementOn___: aBuilder [
 	args := carried isEmpty
 		ifTrue: [#()]
 		ifFalse: [
-			| readers setters |
-			"``[x]'' per carried name -- a REAL block over the enclosing method's
-			temp, which is what makes the class's cell read by reference.  The
-			read is ``var: leafFor:'', not ``localVar:'': bare, with no unbound
-			guard, because that is what the text's ``[x]'' compiles to."
-			readers := carried collect: [:c |
-				aBuilder inBlockDo: [
-					| leaf |
-					leaf := aBuilder leafFor: c asSymbol.
-					"Built inside a method-local class helper -- in a def it
-					builds as a value (plan P3.5) -- a name the helper carries is
-					read through the helper's own reader block, not its copy."
-					aBuilder add: ((aBuilder classBuildEmitter notNil
-							ifTrue: [aBuilder classBuildEmitter readOfCarriedLeaf: leaf])
-						ifNil: [aBuilder var: leaf])]].
-			"``[:v | x := v]'' per carried name, the write half, over the SAME
-			leaf.  One per carried name rather than one per written name: the
-			write set is a side effect OF generating the class emit and so is
-			not known until after the helper's selector and arity have been
-			fixed, while the carried list is a static property of the tree.  An
-			unused setter block costs one block object and nothing else."
-			setters := carried collect: [:c |
-				aBuilder blockWithArg: #'___cellSetVal___' do: [:vLeaf |
-					| leaf outerSetter |
-					leaf := aBuilder leafFor: c asSymbol.
-					aBuilder add: (aBuilder assign: leaf from: (aBuilder var: vLeaf)).
-					"...and a write to a name the enclosing helper carries goes
-					out through that helper's own setter too."
-					outerSetter := aBuilder classBuildEmitter notNil
-						ifTrue: [aBuilder classBuildEmitter setterForCarriedLeaf: leaf].
-					outerSetter ifNotNil: [
-						aBuilder add: (aBuilder send: #'value:' to: (aBuilder var: outerSetter)
-							with: { aBuilder var: vLeaf } env: 0)]]].
-			{ aBuilder arrayOf: readers. aBuilder arrayOf: setters }].
+			"``[x]'' and ``[:v | x := v]'' per carried name: see
+			___irCarriedReaderBlockFor___:on: and ___irCarriedSetterBlockFor___:on:.
+			A setter per carried name rather than per written name: the write
+			set is a side effect OF generating the class emit and so is not
+			known until after the helper's selector and arity have been fixed,
+			while the carried list is a static property of the tree.  An unused
+			setter block costs one block object and nothing else."
+			{ aBuilder arrayOf: (carried collect: [:c |
+					self ___irCarriedReaderBlockFor___: c on: aBuilder]).
+			  aBuilder arrayOf: (carried collect: [:c |
+					self ___irCarriedSetterBlockFor___: c on: aBuilder]) }].
 	preNodes isEmpty ifFalse: [args := args , { aBuilder arrayOf: preValues }].
 	aBuilder at: self beginPosition.
+	"THE SEND IS RECORDED with its helper (___irNoteClassHelperSend___:selector:),
+	so a copy of this method onto a class that cannot reach the helper can
+	still build the class (PyMethodIRBuilder >> ___irWithHelpersReachableFrom___:do:)."
+	call := aBuilder ___irNoteClassHelperSend___:
+		(aBuilder send: sel to: aBuilder selfNode with: args env: 1)
+		selector: sel.
+	decoValues isEmpty ifFalse: [
+		^ self ___emitIRCallerDecorationOf___: call values: decoValues
+			carried: carried cells: src classBuildEmitter callerCellNames
+			toModule: routesToModule on: aBuilder].
 	"``global C; class C: ...'' binds the MODULE's C, not a temp of the
 	enclosing scope -- the same rule and the same store the assignment, the
 	for-target and the import alias all route through.  Only the binding
@@ -1814,18 +2200,11 @@ ClassDefAst >> ___emitIRStatementOn___: aBuilder [
 			overwrote the class with nil, and the next read of the name raised
 			NameError (test_global test_class_def, flag-on only).  The text
 			path emits no outer store here either; this is the same shape."
-			aBuilder add: (aBuilder ___irNoteClassHelperSend___:
-				(aBuilder send: sel to: aBuilder selfNode with: args env: 1)
-				selector: sel).
+			aBuilder add: call.
 			^ self].
-	"THE SEND IS RECORDED with its helper (___irNoteClassHelperSend___:selector:),
-	so a copy of this method onto a class that cannot reach the helper can
-	still build the class (PyMethodIRBuilder >> ___irWithHelpersReachableFrom___:do:)."
 	aBuilder add: (aBuilder
 		assign: (aBuilder leafFor: (self ___manglePrivate___: name) asSymbol)
-		from: (aBuilder ___irNoteClassHelperSend___:
-			(aBuilder send: sel to: aBuilder selfNode with: args env: 1)
-			selector: sel)).
+		from: call).
 	^ self
 
 ]
@@ -1859,6 +2238,52 @@ ClassDefAst >> ___emitNonlocalClassCellWrite___: stmt on: e [
 		e send: #'___grailSetClassCell___:' env: 1
 			to: [e paren: [CallAst ___emitEnclosingClassRead___: read on: e]]
 			with: {[e parenthesizedNode: valueAst]}]
+
+]
+
+{ #category : 'Grail-code generation' }
+ClassDefAst >> ___emitQualnameStoreOn___: e [
+	"``__qualname__'' when this class is nested: the dotted path CPython gives
+	it, read off the lexical scope stack -- ``Outer.Inner'', ``fn.<locals>.C'',
+	``Outer.meth.<locals>.C''.  object class >> __qualname__ looks for exactly
+	this holder entry and falls back to the bare name, so a top-level class needs
+	no store and gets none (the prefix is nil).
+
+	Stamped BEFORE THE BODY RUNS, where CPython's compiler puts its
+	``__qualname__ = ...'' store: at the top of the class body.  It used to go
+	out after the body, just ahead of the class decorators, and that was too
+	late for everything the body runs -- a METHOD decorator is applied at its
+	def, and the function it is handed (UnboundMethod >> __qualname__) builds
+	its name from this class's qualname.  Read before the stamp, that was the
+	bare ``C'', so ``def f(): class C: @d def m'' handed d a function named
+	``C.m'' where CPython's is ``f.<locals>.C.m'' (#2291) -- and the answer is
+	memoized per (class, selector), so ``C.m.__qualname__'' read afterwards
+	kept the short name too (``Inner.im'' for ``f.<locals>.C.Inner.im'', in
+	a class nested in that one).
+
+	This replaced a store the PARENT emitted after each nested class's emit,
+	built from the parent's own runtime ``__qualname__''.  Three things were
+	wrong with that and are right here: it ran BEFORE the parent's own qualname
+	was stamped, so a doubly-nested class read the short answer; it selected
+	direct ClassDefAst children only, so a class under a class-body ``if'' got
+	nothing; and it had to guard on the target still being a class, because it
+	ran after the nested DECORATORS and ``@member'' on a nested enum class
+	returns a marker with no holder.  Stamped here it precedes the class
+	decorators too, which is also where CPython stamps it -- a decorator that
+	returns something else never receives the qualname in CPython either.  A
+	``__qualname__ = ...'' in the body runs later and so still overrides it."
+	"A class whose name the enclosing function declares ``global'' binds at
+	module level and so has the BARE qualname -- CallAst ___qualnameFor___:name:
+	applies that rule for a def, and the prefix walk alone does not.
+	``def f(): global Bad; class Bad: ...'' reported ``f.<locals>.Bad'', so
+	pickle refused it as a local object (test_pickle's test_evil_* tests)."
+
+	((CallAst ___isGlobalDeclaredScope___: self)
+		ifTrue: [nil]
+		ifFalse: [CallAst ___qualnamePrefixBefore___: self]) ifNotNil: [:prefix |
+		e statement: [
+			e send: #'___classHolderAttrStore___:put:' env: 1 to: [e var: self ___stVarName___]
+				with: {[e symbol: '___qualname___']. [e string: prefix , '.' , name asString]}]]
 
 ]
 
@@ -2087,41 +2512,90 @@ ClassDefAst >> ___inferredSlotNames___ [
 ]
 
 { #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irApplyDecorators___: decoValues to: anInnerNode on: aBuilder [
+	"``d1 value: {d2 value: {anInnerNode} value: nil} value: nil'' -- the class
+	decorators whose VALUES are the nodes decoValues (in source order, the
+	outermost first) applied to anInnerNode bottom-up, as the walk applies them
+	(printSmalltalkRuntimeWith:), each application stamped at its decorator's
+	own node (#1406, #1518) -- built on aBuilder in the class statement's
+	enclosing frame (#2387).  Each send is built after its receiver and its
+	argument, so the stamp is the last one set before it."
+
+	| node |
+	node := anInnerNode.
+	decoValues size to: 1 by: -1 do: [:i |
+		| arr nilArg deco |
+		arr := aBuilder arrayOf: { node }.
+		nilArg := aBuilder nilLit.
+		deco := self ___decoratorNodeAt___: i.
+		(self ___irMapsDecoratorNode___: deco)
+			ifTrue: [aBuilder atNode: deco]
+			ifFalse: [aBuilder at: self beginPosition].
+		node := aBuilder send: #'value:value:' to: (decoValues at: i) with: { arr. nilArg } env: 1].
+	^ node
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irApplyDecoratorsFrom___: anIndex values: decoValues to: anInnerNode with: e [
+	"Push onto e the application of the class decorators anIndex to the last
+	-- their VALUES are the nodes decoValues -- to anInnerNode, bottom-up, each
+	built under e's mapDecorator:of:do: as the walk's own loop builds it
+	(printSmalltalkRuntimeWith:), so the stamping, and the machinery's position
+	after each, are the walk's (#2387)."
+
+	anIndex > decoValues size ifTrue: [^ e node: anInnerNode].
+	^ e mapDecorator: (self ___decoratorNodeAt___: anIndex) of: self do: [
+		e send: #'value:value:' env: nil
+			to: [e node: (decoValues at: anIndex)]
+			with: {
+				[e braceArray: {[
+					self ___irApplyDecoratorsFrom___: anIndex + 1 values: decoValues
+						to: anInnerNode with: e]}].
+				[e nilLiteral]}]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___irBuildClassHelper___: aSelector carrying: carriedNames pre: preNodes on: aBuilder [
 	"The method-local class helper BUILT THROUGH IR (P3.2): a PyMethodIRBuilder
-	holding the same method ___irHelperSourceWithSelector___:carrying: writes as
-	text, built by the same walk of printSmalltalkRuntimeWith: through a
-	ClassBuildIREmitter.  Answered unbuilt-for-a-class: the enclosing builder
-	files it (PyMethodIRBuilder >> ___irNoteClassHelper___:source:classSide:)
-	on the class the enclosing method is installed on, or once per class for a
+	holding the class build, made by the walk the text arm prints the class
+	with (printSmalltalkRuntimeWith:) through a ClassBuildIREmitter.  It is
+	the only helper since plan P3.7c deleted the compiled-text one.
+	Answered unbuilt-for-a-class: the enclosing builder files it
+	(PyMethodIRBuilder >> ___irNoteClassHelper___:source:classSide:) on the
+	class the enclosing method is installed on, or once per class for a
 	shared build.
 
-	THE HELPER IS STILL ITS OWN METHOD, with the text helper's selector shape,
+	THE HELPER IS ITS OWN METHOD, with cut 76's helper selector shape,
 	because it is CPython's class-body frame: BaseException >>
 	___classBodyHelperClassNameFor___: names that frame for the class, and
 	ClassBodyTracebackTestCase pins it.
 
 	ITS ARGUMENTS, in order:
 	  * ``___irCaptured___'' and ``___irSetters___'' -- the reader and setter
-	    blocks of the carried captures, as the text helper takes them;
-	  * ``___irPre___'' -- the VALUES of the class's decorators, bases and
-	    keywords, which the CALLER evaluated in the enclosing frame in
-	    CPython's __build_class__ order (___irHeaderNodes___).  Each is
+	    blocks of the carried captures (cut 78);
+	  * ``___irPre___'' -- the VALUES of the class's bases and keywords,
+	    which the CALLER evaluated in the enclosing frame in CPython's
+	    __build_class__ order, after the decorators (___irHelperPreNodes___).  Each is
 	    unpacked into a temp ``___irPre_<k>___'' and the emitter reads that
 	    temp wherever the class build names the node.
 
-	THE PROLOGUE is the text helper's, built directly: the class's binding
-	temp, the capture cells and their seeded identifiers, the body's codegen
-	helper temps.  The text helper declares ``___curPos___'' for a body with
-	control flow; this one never does, as an IR method derives its positions
-	from its step points (ClassBuildIREmitter >> curPos:).
+	THE PROLOGUE, built directly: the class's binding temp, the capture cells
+	and their seeded identifiers, the body's codegen helper temps.  It never
+	declares ``___curPos___'', as an IR method derives its positions from its
+	step points (ClassBuildIREmitter >> curPos:).
 
 	THE SOURCE attached is the class statement's own slice, decorators
 	included, as a def's IR method attaches the def's, so a step point
 	resolves to a Python line through the position map.  The class-build
 	machinery is deliberately NOT stamped (ClassBuildIREmitter's class
-	comment): only a decorator's application is, at the decorator's line
-	(#1518)."
+	comment).
+
+	A DECORATED class's helper answers it UNDECORATED: the decorators are
+	evaluated and applied by the caller, in the enclosing frame, as CPython
+	applies them (#2387, ___emitIRCallerDecorationOf___:...), so
+	``___irPre___'' holds only the bases and keywords (___irHelperPreNodes___)."
 
 	^ self ___irBuildClassHelper___: aSelector carrying: carriedNames pre: preNodes
 		on: aBuilder nested: false
@@ -2139,6 +2613,28 @@ ClassDefAst >> ___irBuildClassHelper___: aSelector carrying: carriedNames pre: p
 	place (___irHelperEmitContext___:curPos:do:), and it carries the outer
 	helper's captures unchanged; it is counted on a census row of its own,
 	so the method-local helper count stays what it was."
+
+	^ self ___irBuildClassHelper___: aSelector carrying: carriedNames pre: preNodes
+		on: aBuilder nested: isNested module: false
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irBuildClassHelper___: aSelector carrying: carriedNames pre: preNodes on: aBuilder nested: isNested module: isModule [
+	"___irBuildClassHelper___:carrying:pre:on:nested:, or, when isModule is
+	true, the helper of a MODULE-LEVEL class statement (P4.4b), built for the
+	statement helper of the module body's seam whose builder is aBuilder
+	(___emitIRModuleClassStatementOn___:).
+
+	A module-level class's helper carries nothing and leaves to its caller,
+	beside the decorators, everything the walk makes only for a module-scope
+	class: the canonical probe and guard, the end-of-build mark, the register,
+	the overlay reset and the binding (ClassBuildIREmitter >>
+	leavesModuleStatementToCaller).  Its emit context is the module body's,
+	NOT the method-local helper's: the class-method seam stays on, so the
+	class's defs are registered for their IR build and installed through
+	___irInstallDef:, exactly as the text arm's class build installs them
+	(___irModuleHelperEmitContextDo___:)."
 
 	| hb e module moduleSrc begin end bindName firstLine restOffset savedValueDefNode |
 	hb := PyMethodIRBuilder class: aBuilder targetClass selector: aSelector env: 1.
@@ -2174,12 +2670,25 @@ ClassDefAst >> ___irBuildClassHelper___: aSelector carrying: carriedNames pre: p
 		(self ___enclosingScopeIdentifierFor___: c asSymbol) = bindName])
 			ifFalse: [hb tempNamed: bindName asSymbol].
 	carriedNames doWithIndex: [:c :i |
+		| ident |
 		hb tempNamed: ('___irCell_' , i printString , '___') asSymbol.
 		hb tempNamed: ('___irSetter_' , i printString , '___') asSymbol.
-		hb tempNamed: (self ___enclosingScopeIdentifierFor___: c asSymbol) asSymbol].
+		ident := self ___enclosingScopeIdentifierFor___: c asSymbol.
+		hb tempNamed: ident asSymbol.
+		"A capture spelled like a Smalltalk pseudo-variable is the enclosing
+		def's transport temp (``_super''), which a def's own builder registers
+		under the PYTHON name (FunctionDefAst >> ___irLeafNameFor___:), so a
+		read of ``super'' in a lambda or comprehension finds its leaf; the
+		helper registers it under both (plan P3.7b: ``class super:'' in a def,
+		read by its method-local class's body).  Not ``self'', ``nil'',
+		``true'' or ``false'', which the class build emitter's ``var:'' reads
+		as the receiver and the literals."
+		(ident ~= c asString
+			and: [(#(#'self' #'nil' #'true' #'false') includes: c asSymbol) not])
+				ifTrue: [hb localNamed: c asSymbol sharing: ident asSymbol]].
 	self ___classBodyHelperTemps___ do: [:t | hb tempNamed: t asString asSymbol].
 	preNodes doWithIndex: [:n :k | hb tempNamed: ('___irPre_' , k printString , '___') asSymbol].
-	"The capture prologue, as the text helper's: the cell, the setter, and the
+	"The capture prologue (cut 78): the cell, the setter, and the
 	identifier seeded from the cell for the reads the build makes eagerly."
 	carriedNames doWithIndex: [:c :i |
 		| cell |
@@ -2196,6 +2705,10 @@ ClassDefAst >> ___irBuildClassHelper___: aSelector carrying: carriedNames pre: p
 			from: (hb send: #at: to: (hb localVar: #'___irPre___') with: { hb obj: k } env: 0))].
 	e := ClassBuildIREmitter on: hb.
 	e carried: carriedNames.
+	"A decorated class's decorators are applied by this helper's CALLER, which
+	evaluated them (#2387): the helper answers the undecorated class."
+	e leavesDecoratorsToCaller: (isModule or: [self ___irCallerAppliesDecorators___]).
+	e leavesModuleStatementToCaller: isModule.
 	"...and every READ of a carried name goes through its reader block, not
 	the seeded copy (plan P3.5, #2292): a lambda, a generator expression, a
 	def built as a value or the annotate block runs after the class statement,
@@ -2214,7 +2727,9 @@ ClassDefAst >> ___irBuildClassHelper___: aSelector carrying: carriedNames pre: p
 	preNodes doWithIndex: [:n :k |
 		e pre: n at: (hb leafFor: ('___irPre_' , k printString , '___') asSymbol)].
 	importlib ___irCensusOn___ ifTrue: [
-		importlib ___irCensusNote___: (isNested ifTrue: [#'th:irNestedHelper'] ifFalse: [#'th:irHelper'])
+		importlib ___irCensusNote___: (isModule
+				ifTrue: [#'th:irModuleHelper']
+				ifFalse: [isNested ifTrue: [#'th:irNestedHelper'] ifFalse: [#'th:irHelper']])
 			module: importlib ___irCensusModuleName___ def: name asString count: 1].
 	"A class built inside a def a helper builds as a VALUE (plan P3.5: a class
 	in a generic method's body, ``class Host: def m[T](self): class Nested:
@@ -2224,15 +2739,29 @@ ClassDefAst >> ___irBuildClassHelper___: aSelector carrying: carriedNames pre: p
 	read does not have, so the window is closed for this build."
 	savedValueDefNode := CallAst classBodyValueDefNode.
 	CallAst classBodyValueDefNode: nil.
-	[isNested
-		ifTrue: [self printSmalltalkRuntimeWith: e]
+	[isModule
+		ifTrue: [self ___irModuleHelperEmitContextDo___: [self printSmalltalkRuntimeWith: e]]
 		ifFalse: [
-			self ___irHelperEmitContext___: carriedNames curPos: false do: [
-				self printSmalltalkRuntimeWith: e]]]
+			isNested
+				ifTrue: [self printSmalltalkRuntimeWith: e]
+				ifFalse: [
+					self ___irHelperEmitContext___: carriedNames do: [
+						self printSmalltalkRuntimeWith: e]]]]
 		ensure: [CallAst classBodyValueDefNode: savedValueDefNode].
 	e assertDepth: 0.
 	hb add: (hb return: (hb localVar: bindName asSymbol)).
 	^ hb
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irCallerAppliesDecorators___ [
+	"Does the caller of this class's IR helper apply its decorators (#2387)?
+	For every decorated class: CPython applies a class decorator from the frame
+	the class statement runs in.  An undecorated class's helper is built as it
+	always was, closure cells and binding included."
+
+	^ decorator_list notNil and: [decorator_list notEmpty]
 
 ]
 
@@ -2270,6 +2799,74 @@ ClassDefAst >> ___irCarriedCaptureNames___: localNames [
 	self ___irEnclosingFunctionDef___ isNil ifTrue: [^ #()].
 	^ (self ___irClassCapturedNames___: localNames)
 		asSortedCollection: [:a :b | a asString <= b asString]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irCarriedNamed___: aName in: carried [
+	"The carried capture spelled aName, or raise: a cell the caller stores
+	(___emitIRCallerClassCellsOn___:...) for a name the helper does not carry
+	is a drift between eligibility and the emit, which falls the def back to
+	text."
+
+	^ carried
+		detect: [:c | c asString = aName asString]
+		ifNone: [
+			Error signal: 'IR class helper for ' , name asString , ': captured '''
+				, aName asString , ''' is not carried']
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irCarriedReaderBlockFor___: aName on: aBuilder [
+	"``[x]'' for the carried capture aName -- a REAL block over the enclosing
+	method's temp, which is what makes the class's cell read by reference.  The
+	read is ``var: leafFor:'', not ``localVar:'': bare, with no unbound guard,
+	because that is what the text's ``[x]'' compiles to.  The helper's argument
+	(___emitIRStatementOn___:), and the cell a caller stores after the
+	decorators (___emitIRCallerClassCellsOn___:...)."
+
+	^ aBuilder inBlockDo: [
+		| leaf |
+		leaf := aBuilder leafFor: aName asSymbol.
+		"Built inside a method-local class helper -- in a def it builds as a
+		value (plan P3.5) -- a name the helper carries is read through the
+		helper's own reader block, not its copy."
+		aBuilder add: ((aBuilder classBuildEmitter notNil
+				ifTrue: [aBuilder classBuildEmitter readOfCarriedLeaf: leaf])
+			ifNil: [aBuilder var: leaf])]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irCarriedSetterBlockFor___: aName on: aBuilder [
+	"``[:v | x := v]'' for the carried capture aName, the write half of
+	___irCarriedReaderBlockFor___:on:, over the SAME leaf."
+
+	^ aBuilder blockWithArg: #'___cellSetVal___' do: [:vLeaf |
+		| leaf outerSetter |
+		leaf := aBuilder leafFor: aName asSymbol.
+		aBuilder add: (aBuilder assign: leaf from: (aBuilder var: vLeaf)).
+		"...and a write to a name the enclosing helper carries goes out
+		through that helper's own setter too."
+		outerSetter := aBuilder classBuildEmitter notNil
+			ifTrue: [aBuilder classBuildEmitter setterForCarriedLeaf: leaf].
+		outerSetter ifNotNil: [
+			aBuilder add: (aBuilder send: #'value:' to: (aBuilder var: outerSetter)
+				with: { aBuilder var: vLeaf } env: 0)]]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irCellStore___: aKey of: aLeaf value: aNode on: aBuilder [
+	"``<aLeaf> ___pyAttrStore___: #'<aKey>' put: <aNode>'' -- a closure-cell
+	store, as ___emitClosureCellStoresOn:className:saved:savedWrite: writes it."
+
+	^ aBuilder
+		send: #'___pyAttrStore___:put:'
+		to: (aBuilder var: aLeaf)
+		with: { aBuilder obj: aKey asSymbol. aNode }
+		env: 1
 
 ]
 
@@ -2342,30 +2939,23 @@ ClassDefAst >> ___irClassBodyIfBranchReason___: aStmt bound: boundNames [
 	function the parser wraps in an ``if'' for a PEP 695 method, class or
 	alias in the body (PythonParser >> ___rewriteTypeParamStatement___),
 	whose reads of the class namespace go through the class variable (NameAst
-	>> ___emitIRAnnotationScopeClassRead___:on:).  Refused: a def the parser
-	re-classed (a @staticmethod / @classmethod in a branch), which the
-	nested-def emitter does not build, and one whose decorator reads its own
-	name (the pre-evaluated wrapper)."
+	>> ___emitIRAnnotationScopeClassRead___:on:).  A def the parser re-classed
+	(@staticmethod / @classmethod) and one whose decorator reads its own name
+	are built the same way (plan P3.7, ___irClassBodyValueDefReason___:bound:)."
 	(aStmt isKindOf: FunctionDefAst) ifTrue: [
-		| row |
-		row := (CallAst ___isTypeParamScope___: aStmt) ifTrue: ['typeParams'] ifFalse: ['if:def'].
-		"A plain def in a class body is an InstanceFunctionDefAst, a marker
-		subclass the closure form emits as any def."
-		(aStmt class == FunctionDefAst or: [aStmt class == AsyncFunctionDefAst
-			or: [aStmt class == InstanceFunctionDefAst]])
-				ifFalse: [^ row , ':reclassed'].
-		aStmt ___needsPreEvaluatedDecorators___ ifTrue: [^ row , ':decoratorReadsName'].
-		(aStmt decorator_list ifNil: [#()]) do: [:deco |
-			((deco isKindOf: Symbol) or: [deco isKindOf: ConstantAst]) ifFalse: [
-				(self ___irClassBodyValueReason___: deco bound: boundNames)
-					ifNotNil: [:r | ^ row , ':decorator:' , r]]].
-		^ nil].
-	(aStmt isKindOf: ClassDefAst) ifTrue: [^ 'if:class'].
+		^ (self ___irClassBodyValueDefReason___: aStmt bound: boundNames) ifNotNil: [:r |
+			((CallAst ___isTypeParamScope___: aStmt) ifTrue: ['typeParams:'] ifFalse: ['if:def:']) , r]].
+	"A class in a branch: emitClassBodyIfBranch:on: builds it with the nested
+	class's own helper inside a value block and stores it through the
+	definitional store (plan P3.7)."
+	(aStmt isKindOf: ClassDefAst) ifTrue: [
+		^ (self ___irNestedClassReason___: aStmt bound: boundNames) ifNotNil: [:r |
+			'if:class:' , (r asString copyFrom: 'irHelper:nestedClass:' size + 1 to: r size)]].
 	((aStmt isKindOf: AssignAst)
 		and: [aStmt targets allSatisfy: [:t | t isKindOf: NameAst]]) ifTrue: [
-			(aStmt targets anySatisfy: [:t |
-				#(#'__renamed__' #'__transient__' #'__slots__') includes: t id asSymbol])
-					ifTrue: [^ 'if:specialName'].
+			"``__slots__'' (and ``__renamed__'' / ``__transient__'') in a branch
+			is a definitional store like any other; what the walk reads of it
+			statically it reads through either emitter (plan P3.7)."
 			^ (self ___irClassBodyValueReason___: aStmt value bound: boundNames)
 				ifNotNil: [:r | 'if:assign:' , r]].
 	((aStmt isKindOf: AnnAssignAst) and: [aStmt target isKindOf: NameAst]) ifTrue: [
@@ -2375,8 +2965,14 @@ ClassDefAst >> ___irClassBodyIfBranchReason___: aStmt bound: boundNames [
 	((self ___isClassBodyRuntimeStatement___: aStmt)
 		or: [(aStmt isKindOf: AssignAst) or: [aStmt isKindOf: DeleteAst]])
 			ifTrue: [^ self ___irClassBodyRuntimeReason___: aStmt bound: boundNames].
-	"A constant expression is not evaluated; anything else in a branch -- an
-	import, a ``global'' -- is not the branch emit's."
+	"An ``import'' in a branch takes the runtime emit, its names stored on the
+	class (StatementAst >> ___emitIRImportStoreOf___:from:on:, plan P3.7)."
+	((aStmt isKindOf: ImportAst) or: [aStmt isKindOf: ImportFromAst])
+		ifTrue: [^ self ___irClassBodyRuntimeReason___: aStmt bound: boundNames].
+	"A ``global'' or ``nonlocal'' declaration emits nothing on either path."
+	((aStmt isKindOf: GlobalAst) or: [aStmt isKindOf: NonlocalAst]) ifTrue: [^ nil].
+	"A constant expression is not evaluated; anything else in a branch is not
+	the branch emit's."
 	((aStmt isKindOf: ExprAst) and: [aStmt value isKindOf: ConstantAst]) ifTrue: [^ nil].
 	^ 'if:' , aStmt class name asString
 
@@ -2384,7 +2980,7 @@ ClassDefAst >> ___irClassBodyIfBranchReason___: aStmt bound: boundNames [
 
 { #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___irClassBodyIfReason___: anIf bound: boundNames [
-	"Why the class-body ``if'' anIf keeps the class on the TEXT helper, as the
+	"Why the class-body ``if'' anIf refuses the class (and so its def), as the
 	tail of a census row, or nil when the IR backend builds it (plan P3.4).
 
 	The walk builds it through the emitter (emitClassBodyIf:on:): the test is a
@@ -2411,118 +3007,133 @@ ClassDefAst >> ___irClassBodyIfReason___: anIf bound: boundNames [
 { #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___irClassBodyRuntimeReason___: aStmt bound: boundNames [
 	"Why the class-body RUNTIME statement aStmt -- one the walk emits through
-	its own emitter (ClassBuildIREmitter >> statementNode:) -- keeps the class
-	on the TEXT helper, as the tail of a census row, or nil when the IR backend
+	its own emitter (ClassBuildIREmitter >> statementNode:) -- refuses the class
+	(and so its def), as the tail of a census row, or nil when the IR backend
 	builds it (plan P3.4).
 
 	The statement's own IR emitter builds it, as in a def, on the helper's
 	builder: a name it READS is a class-body value read (NameAst >>
 	___emitClassBodyValueWith___:), and a bare name it BINDS -- an assignment,
 	a ``for'' target, an ``except ... as'' or ``with ... as'' name, an
-	augmented assignment, a ``del'' -- goes to the class's definitional store,
-	as the text's class-body branches send it
-	(AbstractNode >> ___emitIRClassBodyRuntimeStoreOf___:from:on:).
+	augmented assignment, a ``del'', an import, a ``match'' capture, an
+	annotated name -- goes to the class's definitional store, as the text's
+	class-body branches send it (AbstractNode >>
+	___emitIRClassBodyRuntimeStoreOf___:from:on:).
 
 	Admitted inside it: expression statements, assignments (one target: a
-	name, an attribute, a subscript or a nest of them), augmented
-	assignments, ``del'', ``if'', ``for'', ``while'', ``try'', ``with'',
-	``raise'', ``assert'', ``pass'', ``break'' and ``continue'', and an
-	annotation of an attribute or subscript.  Every expression in it is
-	admitted as a class-body value is (___irClassBodyValueReason___:bound:).
-	Refused, each under its own row: a def or a class (built as a value in a
-	block, P3.5), a chained assignment, an annotated NAME (whose record the
-	statement emit does not keep), an async statement, ``except*'', and the
-	scope declarations and imports."
+	name, an attribute, a subscript or a nest of them; or a chain of them),
+	augmented assignments, ``del'', ``if'', ``for'', ``while'', ``try'' (and
+	``except*''), ``with'', ``raise'', ``assert'', ``match'', imports,
+	``pass'', ``break'' and ``continue'', an annotation of a name, an
+	attribute or a subscript; and (plan P3.7) a def or a class, built as the
+	class-body ``if'' builds one -- a value def or a nested class's helper,
+	stored through the definitional store (FunctionDefAst >>
+	___emitIRClassBodyRuntimeDefOn___:, ClassDefAst >>
+	___emitIRClassBodyRuntimeClassOn___:), judged as that one is and not
+	walked into.  Every expression in it is admitted as a class-body value is
+	(___irClassBodyValueReason___:bound:).  Refused, each under its own row: an
+	async statement and the scope declarations."
 
-	| reason |
-	reason := nil.
-	aStmt ___descendantsDo___: [:n |
-		reason isNil ifTrue: [
-			(n isKindOf: StatementAst) ifTrue: [
-				reason := self ___irClassBodyRuntimeStatementShapeReason___: n].
-			(reason isNil and: [(n isKindOf: ExpressionAst)
-				and: [(n parent isKindOf: ExpressionAst) not]]) ifTrue: [
-					reason := (self ___irClassBodyValueReason___: n bound: boundNames)
-						ifNotNil: [:r | 'runtime:' , r]]]].
-	^ reason
+	^ self ___irClassBodyRuntimeReasonIn___: aStmt bound: boundNames
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irClassBodyRuntimeReasonIn___: aNode bound: boundNames [
+	"___irClassBodyRuntimeReason___:bound:'s walk: aNode and its subtree, but
+	not into a def or class it builds as a value (judged whole) or an
+	expression (judged by ___irClassBodyValueReason___:bound:, which walks
+	it).  ``parent'' points up and is skipped."
+
+	| reason ivars |
+	(aNode isKindOf: FunctionDefAst) ifTrue: [
+		^ (self ___irClassBodyValueDefReason___: aNode bound: boundNames)
+			ifNotNil: [:r | 'runtime:def:' , r]].
+	(aNode isKindOf: ClassDefAst) ifTrue: [
+		^ (self ___irNestedClassReason___: aNode bound: boundNames) ifNotNil: [:r |
+			'runtime:class:' , (r asString copyFrom: 'irHelper:nestedClass:' size + 1 to: r size)]].
+	(aNode isKindOf: StatementAst) ifTrue: [
+		(self ___irClassBodyRuntimeStatementShapeReason___: aNode) ifNotNil: [:r | ^ r]].
+	((aNode isKindOf: ExpressionAst) and: [(aNode parent isKindOf: ExpressionAst) not]) ifTrue: [
+		^ (self ___irClassBodyValueReason___: aNode bound: boundNames)
+			ifNotNil: [:r | 'runtime:' , r]].
+	ivars := aNode class allInstVarNames.
+	1 to: ivars size do: [:i |
+		| v |
+		(ivars at: i) == #'parent' ifFalse: [
+			v := aNode instVarAt: i.
+			(v isKindOf: AbstractNode)
+				ifTrue: [
+					reason := self ___irClassBodyRuntimeReasonIn___: v bound: boundNames.
+					reason ifNotNil: [^ reason]]
+				ifFalse: [
+					((v isKindOf: Collection) and: [(v isKindOf: CharacterCollection) not]) ifTrue: [
+						v do: [:e |
+							(e isKindOf: AbstractNode) ifTrue: [
+								reason := self ___irClassBodyRuntimeReasonIn___: e bound: boundNames.
+								reason ifNotNil: [^ reason]]]]]]].
+	^ nil
 
 ]
 
 { #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___irClassBodyRuntimeStatementShapeReason___: aStmt [
 	"___irClassBodyRuntimeReason___:bound:'s test of one statement's KIND (its
-	expressions are tested apart), or nil."
+	expressions are tested apart, a def or class is judged whole), or nil."
 
-	(aStmt isKindOf: FunctionDefAst) ifTrue: [^ 'runtime:def'].
-	(aStmt isKindOf: ClassDefAst) ifTrue: [^ 'runtime:class'].
 	(((aStmt isKindOf: AsyncForAst) or: [aStmt isKindOf: AsyncWithAst]))
 		ifTrue: [^ 'runtime:async'].
-	(aStmt isKindOf: AssignAst) ifTrue: [
-		^ aStmt targets size = 1 ifTrue: [nil] ifFalse: ['runtime:chain']].
-	(aStmt isKindOf: AnnAssignAst) ifTrue: [
-		^ (aStmt target isKindOf: NameAst) ifTrue: ['runtime:annotation'] ifFalse: [nil]].
-	((aStmt isKindOf: TryAst)
-		and: [(aStmt handlers ifNil: [#()]) anySatisfy: [:h | h isStar == true]])
-			ifTrue: [^ 'runtime:exceptStar'].
+	"A chain stores each target from one evaluation (AssignAst >>
+	___emitIRChainOn___:): a name through the definitional store (plan P3.7),
+	an attribute, a subscript or an unpack through its own store, as in a def
+	(#2340)."
+	(aStmt isKindOf: AssignAst) ifTrue: [^ nil].
+	"An annotated name stores its value through the definitional store and
+	records that it ran, through the class build emitter (AnnAssignAst >>
+	___emitIRStatementOn___:, plan P3.7)."
+	(aStmt isKindOf: AnnAssignAst) ifTrue: [^ nil].
+	((aStmt isKindOf: ImportFromAst) and: [aStmt wasStarImport]) ifTrue: [^ 'runtime:importStar'].
 	((aStmt isKindOf: ExprAst) or: [(aStmt isKindOf: AugAssignAst)
 		or: [(aStmt isKindOf: DeleteAst) or: [(aStmt isKindOf: IfAst)
 		or: [(aStmt isKindOf: ForAst) or: [(aStmt isKindOf: WhileAst)
 		or: [(aStmt isKindOf: TryAst) or: [(aStmt isKindOf: WithAst)
 		or: [(aStmt isKindOf: RaiseAst) or: [(aStmt isKindOf: AssertAst)
 		or: [(aStmt isKindOf: PassAst) or: [(aStmt isKindOf: BreakAst)
-		or: [aStmt isKindOf: ContinueAst]]]]]]]]]]]]) ifTrue: [^ nil].
+		or: [(aStmt isKindOf: ContinueAst) or: [(aStmt isKindOf: MatchAst)
+		or: [(aStmt isKindOf: ImportAst)
+		or: [aStmt isKindOf: ImportFromAst]]]]]]]]]]]]]]]) ifTrue: [^ nil].
 	^ 'runtime:' , aStmt class name asString
 
 ]
 
 { #category : 'Grail-IR Codegen' }
-ClassDefAst >> ___irClassBodyStatementsAreSimple___ [
-	"Are the class body's top-level statements only the DECLARATIVE kinds --
-	defs, nested classes, a docstring or other bare expression, a plain or
-	annotated assignment?
+ClassDefAst >> ___irClassBodyValueDefReason___: aDef bound: boundNames [
+	"Why a def the class build makes as a VALUE -- one in a class-body ``if''
+	(emitClassBodyIfDef:on:) or in a loop, ``try'' or ``with''
+	(FunctionDefAst >> ___emitIRClassBodyRuntimeDefOn___:) -- refuses the class
+	(and so its def), as the tail of a census row, or nil when the IR
+	backend builds it (ClassBuildIREmitter >> ___valueDef___:).
 
-	Control flow in a class body (``if'', ``for'', ``try'', ``with'', ``del'',
-	an augmented assignment) is emitted by ClassDefAst's runtime-statement
-	branches, which fall through to the ordinary statement emitters and so
-	store ``___curPos___'' -- a temp the helper must not declare, since
-	PyFrame>>___namesIncludeCodegenMarker___: would then read it as a Python
-	frame.  Rare (single digits across the vendored stdlib and the CPython
-	suite corpus) and refused rather than half-handled.
+	Its decorators are class-body values.  A def the parser re-classed
+	(@staticmethod / @classmethod) is built as any def, and the walk applies
+	the wrapper the parser took the decorator into
+	(FunctionDefAst >> ___classBodyValueWrapper___); one whose decorator reads
+	its own name (``@x.setter def x'') evaluates its decorators first
+	(FunctionDefAst >> ___emitIRPreEvaluatedDecoratedOn___:leaf:), both plan
+	P3.7."
 
-	A NESTED class's body is built inline in the text helper, so its control
-	flow stores ``___curPos___'' there too: a nested class counts as simple
-	only when its own body is.  Asked of the outer class alone, ``class
-	Outer: class Inner: for i in ...'' compiled a text helper naming an
-	undefined ``___curPos___'', and the whole module failed to compile on the
-	IR arm."
-
-	| stmts |
-	body isNil ifTrue: [^ true].
-	stmts := body body.
-	(stmts isKindOf: SequenceableCollection) ifFalse: [^ false].
-	^ stmts allSatisfy: [:s |
-		(s isKindOf: FunctionDefAst)
-			or: [((s isKindOf: ClassDefAst) and: [s ___irClassBodyStatementsAreSimple___])
-			or: [(s isKindOf: PassAst)
-			or: [(s isKindOf: ExprAst)
-			or: [(s isKindOf: AssignAst)
-			or: [s isKindOf: AnnAssignAst]]]]]]
+	(aDef decorator_list ifNil: [#()]) do: [:deco |
+		((deco isKindOf: Symbol) or: [deco isKindOf: ConstantAst]) ifFalse: [
+			(self ___irClassBodyValueReason___: deco bound: boundNames)
+				ifNotNil: [:r | ^ 'decorator:' , r]]].
+	^ nil
 
 ]
 
 { #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___irClassBodyValueReason___: anExpr bound: boundNames [
-	"___irClassBodyValueReason___:bound:classCell: for a value that is not an
-	attribute's: an annotation, a default, a decorator."
-
-	^ self ___irClassBodyValueReason___: anExpr bound: boundNames classCell: false
-
-]
-
-{ #category : 'Grail-IR Codegen' }
-ClassDefAst >> ___irClassBodyValueReason___: anExpr bound: boundNames classCell: readsClassCell [
 	"Why the class-body VALUE expression anExpr -- an attribute's value, a
-	method's default -- keeps the class on the TEXT helper, as the tail of a
+	method's default -- refuses the class (and so its def), as the tail of a
 	census row, or nil when the IR backend builds it (plan P3.3).
 
 	The backend builds a class-body expression with the expression's own IR
@@ -2541,18 +3152,33 @@ ClassDefAst >> ___irClassBodyValueReason___: anExpr bound: boundNames classCell:
 	    skips the class namespace there -- except in a comprehension's first
 	    iterable, which is evaluated in the class body and is a class-body
 	    read on both paths;
-	  * NOT a walrus (it binds INTO the class namespace), a yield or an
-	    await, or an f-string;
-	  * NOT ``__class__'', ``__classdict__'' or ``super'', whose class-body
-	    reads have branches of their own -- except, when readsClassCell is
-	    true (an attribute's value), a read of ``__class__'' outside a lambda
-	    or generator expression, which both helpers write through NameAst >>
-	    ___emitClassBodyClassCellWith___: (P3.3c), and a read of ``__class__''
-	    or ``__classdict__'' INSIDE one, the class's own cell, which both
-	    write through NameAst >> ___emitClassBodyOwnCellWith___: (P3.5) --
-	    nor a call of ``locals'', ``vars'',
-	    ``dir'', ``globals'', ``eval'' or ``exec'', which the text rewrites
-	    for the class body;
+	  * NOT a walrus that binds INTO the class namespace (``x = (y := 1)'',
+	    which the whole def refuses first, as classDef:walrus), an await, or
+	    an f-string; but a walrus or a ``yield'' whose scope is a LAMBDA of
+	    the body (plan P3.7b): it binds, or suspends, the lambda's own frame,
+	    which the lambda's IR emitter builds as it does in a def;
+	  * ``__class__'', ``__classdict__'' and ``super'' (plan P3.7b), whose
+	    reads have branches of their own, which NameAst >> ___emitIRValueOn___:
+	    asks in the text's order: ``__class__'' in the body is the enclosing
+	    class's cell or a NameError (___emitClassBodyClassCellWith___:, P3.3c),
+	    and in a lambda or generator expression the class's own cell, as is
+	    ``__classdict__'' (___emitClassBodyOwnCellWith___:, P3.5); a
+	    zero-argument ``super()'' in a lambda is the class's own super proxy
+	    (CallAst >> ___emitClassBodyLambdaSuperProxyWith___:lambda:, #2342),
+	    and ``super'' as a value the builtin's read, or an enclosing def's own
+	    ``super'' (a capture the helper carries under both its names,
+	    ___irBuildClassHelper___:carrying:pre:on:nested:);
+	  * every frame call (plan P3.7b): in a lambda, the lambda's own frame
+	    (#2326); a bare ``eval'' or ``exec'' in the body or a comprehension of
+	    it (#2341); ``locals()'' and zero-argument ``vars()'' in the body
+	    itself (P3.6), which both helpers write through CallAst >>
+	    ___emitClassBodyLocalsWith___: while every class-body name read asks
+	    the class first for a name a write through it bound (NameAst >>
+	    ___emitClassBodyDynamicReadWith___:); ``dir()'' in the body, over that
+	    same namespace; ``locals()'', ``vars()'' or ``dir()'' in a
+	    comprehension of the body, the comprehension's own targets (CallAst >>
+	    ___emitIRScopeNamespaceOn___:); ``globals()'', the module's live view;
+	    and the forms with arguments, ordinary calls;
 	  * a call of a name the class body binds: a sibling def is called as an
 	    UnboundMethod of the class under construction, by the text and by the
 	    IR backend alike (CallAst >> ___readsAsClassBodySiblingCall___, plan
@@ -2571,6 +3197,11 @@ ClassDefAst >> ___irClassBodyValueReason___: anExpr bound: boundNames classCell:
 		reason isNil ifTrue: [
 			((n isKindOf: ExpressionAst)
 				and: [(allowed anySatisfy: [:c | n isKindOf: c]) not]) ifTrue: [
+					"A walrus or a yield in a LAMBDA of the body is the lambda's
+					own (plan P3.7b); one whose scope is the class body is not."
+					(((n isKindOf: NamedExprAst) or: [(n isKindOf: YieldAst)
+							or: [n isKindOf: YieldFromAst]])
+						and: [n ___frameScope___ isKindOf: LambdaAst]) ifFalse: [
 					reason := (n isKindOf: NamedExprAst)
 						ifTrue: [#walrus]
 						ifFalse: [((n isKindOf: YieldAst) or: [(n isKindOf: YieldFromAst)
@@ -2578,22 +3209,7 @@ ClassDefAst >> ___irClassBodyValueReason___: anExpr bound: boundNames classCell:
 							ifTrue: [#yield]
 							ifFalse: [((n isKindOf: JoinedStrAst) or: [n isKindOf: TemplateStrAst])
 								ifTrue: [#fstring]
-								ifFalse: [#valueShape]]]].
-			(reason isNil and: [n isKindOf: NameAst]) ifTrue: [
-				((#(#'__class__' #'__classdict__' #'super') includes: n id asSymbol)
-					and: [(readsClassCell
-						and: [(n id asSymbol == #'__class__'
-							and: [n ___inFunctionScopeOfClassBody___ not
-							and: [(n ___declaredInEnclosingFunction___: #'__class__') not]])
-						or: [n id asSymbol ~~ #'super'
-							and: [n ___inFunctionScopeOfClassBody___
-							and: [(n ___declaredInEnclosingFunction___: n id asSymbol) not
-							and: [(n ___boundInNestedFunction___: n id asSymbol) not]]]]]) not])
-						ifTrue: [reason := #classCell]].
-			(reason isNil and: [(n isKindOf: CallAst) and: [n function isKindOf: NameAst]]) ifTrue: [
-				(#(#'locals' #'vars' #'dir' #'globals' #'eval' #'exec')
-					includes: n function id asSymbol)
-						ifTrue: [reason := #frameCall]]]].
+								ifFalse: [#valueShape]]]]]]].
 	^ reason
 
 ]
@@ -2700,8 +3316,8 @@ ClassDefAst >> ___irClassCapturedNames___: localNames [
 
 { #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___irClassHelperAnnotationReason___: anAnnAssign bound: boundNames [
-	"Why the class-body annotated assignment anAnnAssign keeps the class on the
-	TEXT helper, as a census row, or nil when the IR backend builds it (plan
+	"Why the class-body annotated assignment anAnnAssign refuses the class
+	(and so its def), as a census row, or nil when the IR backend builds it (plan
 	P3.3b).
 
 	The build does two things with ``x: T = v'': it stores v as the attribute
@@ -2724,12 +3340,10 @@ ClassDefAst >> ___irClassHelperAnnotationReason___: anAnnAssign bound: boundName
 
 	| target |
 	target := anAnnAssign target.
-	((target isKindOf: NameAst) and: [anAnnAssign ___isSimpleAnnotation___])
-		ifFalse: [^ #'irHelper:annotation:target'].
-	(anAnnAssign value notNil
-		and: [(anAnnAssign value isKindOf: ConstantAst) not
-		and: [#(#'__renamed__' #'__transient__') includes: target id asSymbol]])
-			ifTrue: [^ #'irHelper:annotation:specialName'].
+	"A parenthesised name, ``(x): T = v'', binds x and records no annotation;
+	the walk does that through either emitter (plan P3.7), as it does a
+	``__renamed__'' or ``__transient__'' value."
+	(target isKindOf: NameAst) ifFalse: [^ #'irHelper:annotation:target'].
 	(anAnnAssign annotation isKindOf: ConstantAst) ifFalse: [
 		(self ___irClassBodyValueReason___: anAnnAssign annotation bound: boundNames)
 			ifNotNil: [:r | ^ ('irHelper:annotation:' , r) asSymbol]].
@@ -2742,59 +3356,51 @@ ClassDefAst >> ___irClassHelperAnnotationReason___: anAnnAssign bound: boundName
 
 { #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___irClassHelperBodyReason___ [
-	"___irClassHelperTextReason___:'s judgement of the class BODY, as a census
+	"___irClassHelperReason___:'s judgement of the class BODY, as a census
 	row, or nil when the IR backend builds it -- for a method-local class, and
 	for a class nested in its body (___irNestedClassReason___:bound:), whose
-	body is judged the same way."
+	body is judged the same way.
 
-	| stmts bound hasValues |
+	A body that calls locals() or vars() (classBodyDynamicLocals) needs nothing
+	of its own (plan P3.6): every class-body read it makes is the shared one,
+	which writes the probe (NameAst >> ___emitClassBodyDynamicReadWith___:)."
+
+	| stmts bound |
 	stmts := body isNil ifTrue: [#()] ifFalse: [body body].
 	(stmts isKindOf: SequenceableCollection) ifFalse: [^ #'irHelper:controlFlow'].
 	bound := self ___irClassBodyBoundNames___.
-	hasValues := false.
 	stmts do: [:s |
 		(s isKindOf: PassAst) ifFalse: [
 			"A statement CPython runs for its effect (P3.4): the walk emits it
 			through the statement's own emitter (statementNode:) or the
 			class-body ``if'' (emitClassBodyIf:on:)."
 			(self ___irClassHelperStatementReason___: s bound: bound) ifNotNil: [:r |
-				r == #runtime ifTrue: [hasValues := true] ifFalse: [^ r]].
+				r == #runtime ifFalse: [^ r]].
 			(s isKindOf: FunctionDefAst)
 				ifTrue: [
-					(self ___irClassHelperDefReason___: s bound: bound) ifNotNil: [:r | ^ r].
-					((s ___defaultedPositionalParams___ asArray , s ___defaultedKeywordOnlyParams___ asArray)
-						anySatisfy: [:pair | ((pair at: 2) isKindOf: ConstantAst) not])
-							ifTrue: [hasValues := true].
-					(s decorator_list notNil and: [s decorator_list notEmpty])
-						ifTrue: [hasValues := true]]
+					(self ___irClassHelperDefReason___: s bound: bound) ifNotNil: [:r | ^ r]]
 				ifFalse: [
 					(s isKindOf: ClassDefAst) ifTrue: [
-						(self ___irNestedClassReason___: s bound: bound) ifNotNil: [:r | ^ r].
-						hasValues := true].
+						(self ___irNestedClassReason___: s bound: bound) ifNotNil: [:r | ^ r]].
 					((s isKindOf: AnnAssignAst) and: [s target isKindOf: NameAst]) ifTrue: [
 						(self ___irClassHelperAnnotationReason___: s bound: bound)
-							ifNotNil: [:r | ^ r].
-						(s annotation isKindOf: ConstantAst) ifFalse: [hasValues := true].
-						(s value notNil and: [(s value isKindOf: ConstantAst) not])
-							ifTrue: [hasValues := true]].
+							ifNotNil: [:r | ^ r]].
 					((s isKindOf: AssignAst)
 						and: [s targets allSatisfy: [:t | t isKindOf: NameAst]]) ifTrue: [
 						(s value isKindOf: ConstantAst) ifFalse: [
-							(s targets anySatisfy: [:t |
-								#(#'__renamed__' #'__transient__') includes: t id asSymbol])
-									ifTrue: [^ #'irHelper:assign:specialName'].
-							(self ___irClassBodyValueReason___: s value bound: bound classCell: true)
-								ifNotNil: [:r | ^ ('irHelper:assign:' , r) asSymbol].
-							hasValues := true]]]]].
-	(hasValues and: [self ___classBodyCanBindDynamically___])
-		ifTrue: [^ #'irHelper:dynamicLocals'].
+							"A ``__renamed__'' or ``__transient__'' value is an
+							ordinary class-body value: the walk reads the
+							declaration statically (renamedNamePairs,
+							transientValueAst) through either emitter (plan P3.7)."
+							(self ___irClassBodyValueReason___: s value bound: bound)
+								ifNotNil: [:r | ^ ('irHelper:assign:' , r) asSymbol]]]]]].
 	^ nil
 
 ]
 
 { #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___irClassHelperDefReason___: aDef bound: boundNames [
-	"Why a def in the class body keeps the class on the TEXT helper, or nil.
+	"Why a def in the class body refuses the class (and so its def), or nil.
 	A def's own body is a method SOURCE either way (a string literal the build
 	compiles at run time), and so are its annotations (the annotations table
 	is a compiled class-side method).  What the build evaluates FOR it in the
@@ -2827,109 +3433,19 @@ ClassDefAst >> ___irClassHelperDefReason___: aDef bound: boundNames [
 ]
 
 { #category : 'Grail-IR Codegen' }
-ClassDefAst >> ___irClassHelperStatementReason___: aStmt bound: boundNames [
-	"How the class-body statement aStmt stands with the IR helper (plan P3.4):
-	nil for a DECLARATIVE statement, which ___irClassHelperTextReason___:
-	judges itself (a def, a nested class, a NAME = value or annotated-name
-	binding, a constant expression); #runtime for a statement CPython runs for
-	its effect that the IR backend builds; otherwise the census row that keeps
-	the class on the text helper.
+ClassDefAst >> ___irClassHelperReason___: localNames [
+	"Why this method-local class's helper cannot be BUILT THROUGH IR, as the
+	tail of a census row, or nil when it can.  A class with a reason refuses
+	its enclosing def (___irMethodLocalClassReason___:, ``classDef:irHelper:
+	<reason>''), so the def is compiled from text, class and all.
 
-	The walk emits a runtime statement in one of four ways, each through the
-	emitter: a class-body ``if'' (emitClassBodyIf:on:), a ``f.attr = v'' on a
-	sibling def (emitMethodAttributeAssign:on:), a store through an attribute
-	of a nested class, after the body (___isClassBodyAttributeAssign___:),
-	and every other one through the statement's own emitter
-	(ClassBuildIREmitter >> statementNode:), under the class-body runtime
-	class when it can bind a name.  What it does not emit at all -- an
-	attribute store on anything else, an augmented store through an attribute
-	or subscript -- is dropped on every path, and stays text so the IR helper
-	does not start dropping it too."
-
-	| reason |
-	((aStmt isKindOf: FunctionDefAst) or: [aStmt isKindOf: ClassDefAst]) ifTrue: [^ nil].
-	((aStmt isKindOf: ExprAst) and: [aStmt value isKindOf: ConstantAst]) ifTrue: [^ nil].
-	"A statement storing a name the body declares ``global'' or ``nonlocal''
-	(plan P3.5): a pending statement the walk builds with its own emitter
-	OUTSIDE the class-body runtime class, so the store goes to the module or
-	to the helper's copy of the carried capture (then out through its setter),
-	as the text's does."
-	((self ___classBodyNonlocalTargetNames___: aStmt) isEmpty not
-		or: [(self ___classBodyGlobalTargetNames___: aStmt) isEmpty not]) ifTrue: [
-			"Its name targets are the declared names, not class-body reads:
-			only the value is judged (``__class__ = 42'' under ``global'' or
-			``nonlocal __class__'', test_super)."
-			reason := (((aStmt isKindOf: AssignAst) or: [aStmt isKindOf: AugAssignAst])
-					and: [(aStmt isKindOf: AssignAst)
-						ifTrue: [aStmt targets allSatisfy: [:tg | tg isKindOf: NameAst]]
-						ifFalse: [aStmt target isKindOf: NameAst]])
-				ifTrue: [(self ___irClassBodyValueReason___: aStmt value bound: boundNames)
-					ifNotNil: [:r | 'runtime:' , r]]
-				ifFalse: [self ___irClassBodyRuntimeReason___: aStmt bound: boundNames].
-			^ reason isNil ifTrue: [#runtime] ifFalse: [('irHelper:declared:' , reason) asSymbol]].
-	((aStmt isKindOf: AssignAst)
-		and: [aStmt targets allSatisfy: [:t | t isKindOf: NameAst]]) ifTrue: [
-			"A global- or nonlocal-declared target is refused below with its
-			declaration."
-			^ nil].
-	((aStmt isKindOf: AnnAssignAst) and: [aStmt target isKindOf: NameAst]) ifTrue: [^ nil].
-	"A ``global'' or ``nonlocal'' DECLARATION emits nothing (plan P3.5).  The
-	statements that store a declared name are pending statements, built by
-	their own emitter OUTSIDE the class-body runtime class: a ``global'' one
-	stores the module binding, a ``nonlocal'' one the helper's copy of the
-	carried capture, which ___emitCarriedNonlocalWriteBack___:on: then pushes
-	out through the setter block (``__class__'' writes the enclosing class's
-	cell instead, ___emitNonlocalClassCellWrite___:on:).  A name the helper
-	cannot reach refuses the whole def (classDef:outerBinding)."
-	((aStmt isKindOf: GlobalAst) or: [aStmt isKindOf: NonlocalAst]) ifTrue: [^ nil].
-	"A ``type X = V'' alias (plan P3.5): the walk builds it as the assignment
-	the parser gave it, under the class-body runtime class, so X is stored on
-	the class; V is a lazy thunk whose names read the class namespace through
-	the annotation-scope read (NameAst >> ___emitIRAnnotationScopeClassRead___:
-	on:)."
-	(aStmt isKindOf: TypeAliasAst) ifTrue: [
-		reason := self ___irClassBodyValueReason___:
-				(aStmt assign isNil ifTrue: [aStmt value] ifFalse: [aStmt assign value])
-			bound: boundNames.
-		^ reason isNil ifTrue: [#runtime] ifFalse: [('irHelper:typeAlias:' , reason) asSymbol]].
-	(aStmt isKindOf: MatchAst) ifTrue: [^ #'irHelper:match'].
-	((aStmt isKindOf: ImportAst) or: [aStmt isKindOf: ImportFromAst])
-		ifTrue: [^ #'irHelper:import'].
-	(aStmt isKindOf: IfAst) ifTrue: [
-		reason := self ___irClassBodyIfReason___: aStmt bound: boundNames.
-		^ reason isNil ifTrue: [#runtime] ifFalse: [('irHelper:' , reason) asSymbol]].
-	((self ___methodAttributeAssigns___) includesIdentical: aStmt) ifTrue: [
-		(self ___irClassBodyValueReason___: aStmt value bound: boundNames)
-			ifNotNil: [:r | ^ ('irHelper:assignTarget:' , r) asSymbol].
-		^ #runtime].
-	(aStmt isKindOf: ExprAst) ifTrue: [
-		(self ___irClassBodyValueReason___: aStmt value bound: boundNames)
-			ifNotNil: [:r | ^ ('irHelper:expression:' , r) asSymbol].
-		^ #runtime].
-	((self ___isClassBodySubscriptAssign___: aStmt)
-		or: [(self ___isClassBodyAttributeAssign___: aStmt)
-		or: [(self ___isClassBodyDeleteStatement___: aStmt)
-		or: [self ___isClassBodyRuntimeStatement___: aStmt]]]) ifTrue: [
-			reason := self ___irClassBodyRuntimeReason___: aStmt bound: boundNames.
-			reason isNil ifTrue: [^ #runtime].
-			^ ((aStmt isKindOf: AnnAssignAst)
-				ifTrue: ['irHelper:annotation:target:' , reason]
-				ifFalse: [(aStmt isKindOf: AssignAst)
-					ifTrue: ['irHelper:assignTarget:' , reason]
-					ifFalse: ['irHelper:controlFlow:' , reason]]) asSymbol].
-	(aStmt isKindOf: AssignAst) ifTrue: [^ #'irHelper:assignTarget'].
-	(aStmt isKindOf: DeleteAst) ifTrue: [^ #'irHelper:delete'].
-	^ ('irHelper:controlFlow:' , aStmt class name asString) asSymbol
-
-]
-
-{ #category : 'Grail-IR Codegen' }
-ClassDefAst >> ___irClassHelperTextReason___: localNames [
-	"Why this method-local class's helper is still COMPILED FROM TEXT rather than
-	built through IR (P3.2), as a census row, or nil when it is built through
-	IR.  The text helper is the per-class fallback while the IR backend grows:
-	everything here is a shape the backend does not build yet, and each later
-	step of plan P3 removes rows.
+	Until plan P3.7c such a class was compiled into a helper method of its
+	own from the class emit's TEXT (``th:text:<reason>''), the per-class
+	fallback while the IR backend grew.  Each step of plan P3 removed rows,
+	and when the census read zero on both corpora, every tests/python fixture
+	with a method-local class and the P3.7 inventories, the text helper and
+	its switch (GRAIL_IR_CLASS_HELPER) were deleted.  What is left here is a
+	shape no corpus writes, refused rather than built wrong.
 
 	The IR backend is the SAME emitter walk as the text (ClassBuildIREmitter).
 	P3.2 admitted a DECLARATIVE body whose every class-body expression is a
@@ -2984,13 +3500,33 @@ ClassDefAst >> ___irClassHelperTextReason___: localNames [
 	methods, classes and aliases in the body (their type-parameter scope is
 	such a def), and ``type'' aliases.
 
-	Still text: a re-classed def (@staticmethod / @classmethod) or a class in a
-	class-body ``if'', a def in a loop, ``try'' or ``with''; an import or
-	``match''; an attribute store the walk drops on every path; a
-	``__renamed__'' or ``__transient__'' value (Grail's persistence
-	declarations) -- and any value or annotation under a locals()/vars() probe
-	(classBodyDynamicLocals), which the shared class-body read does not
-	describe (P3.6).
+	P3.7a admits the class-body statements that bind names the text helper
+	already built: an ``import'' (in the body, whose attribute value the
+	import statement builds through IR, or in an ``if'' or ``try''), ``match'',
+	``except*'', a plain unpack, a chain of names and an annotated name in a
+	loop or ``try'', a parenthesised annotation target, ``__renamed__'' /
+	``__transient__'' / ``__slots__'' values (in a branch too), a re-classed
+	or setter def and a class in a class-body ``if'', and a def or class in a
+	loop, ``try'' or ``with'' (built as the ``if'' builds one), and a ``del''
+	of a def name, which the walk drops on both paths.
+
+	P3.6 admits ``locals()'' and zero-argument ``vars()'' in the body itself:
+	both helpers write the call (CallAst >> ___emitClassBodyLocalsWith___:)
+	and, in a body that makes one, the probe every class-body read asks
+	first (NameAst >> ___emitClassBodyDynamicReadWith___:).
+
+	P3.7b admits the shapes that read a frame or a class cell
+	(___irClassBodyValueReason___:bound:): ``dir()'' and ``globals()'' in the
+	body, ``locals()'' / ``vars()'' / ``dir()'' in a comprehension of it, a
+	walrus or ``yield'' in a lambda of it, ``super'' as a value, and
+	``__class__'' / ``__classdict__'' wherever a class-body value can be --
+	an attribute, a default, a decorator, an annotation, a runtime
+	statement.
+
+	#2368 (#2304 / #2340) admits every class-body store the attribute pairs
+	cannot express (a chain with a subscript target, a starred unpack, an
+	attribute store, an augmented store through an attribute or subscript),
+	each run at its place as a runtime statement.
 
 	The class's decorators, bases and keywords are not class-body expressions:
 	the caller evaluates them in the enclosing frame (___irHeaderNodes___), so
@@ -3000,10 +3536,11 @@ ClassDefAst >> ___irClassHelperTextReason___: localNames [
 	invariant failure, not a row: it raises, and the enclosing method falls
 	back to text as for any IR emit error."
 
-	importlib ___irClassHelperIREnabled___ ifFalse: [^ #'irHelper:off'].
 	"Built under a class body's runtime statements, or in a doit under
 	replaced builtins: printSmalltalkOn: writes those differently, and neither
-	reaches a method-local helper today."
+	reaches a method-local helper (measured for P3.7c: a class in a def in a
+	class-body loop, ``try'' or ``if'' is built with no runtime class set, and
+	a doit's defs are not IR)."
 	CallAst classBodyRuntimeClass notNil ifTrue: [^ #'irHelper:classBodyRuntime'].
 	self ___builtinsAreOverridden___ ifTrue: [^ #'irHelper:builtinsOverridden'].
 	self ___irClassHelperBodyReason___ ifNotNil: [:r | ^ r].
@@ -3014,98 +3551,110 @@ ClassDefAst >> ___irClassHelperTextReason___: localNames [
 ]
 
 { #category : 'Grail-IR Codegen' }
-ClassDefAst >> ___irCollectDeferredReads___: aNode into: aSet deferred: deferredBool [
-	"Add to aSet every name READ inside a deferred scope in aNode's subtree.
-	deferredBool says whether aNode is already inside one.  Skips ``parent'',
-	as every one of these walks must, or it climbs out and never terminates.
+ClassDefAst >> ___irClassHelperStatementReason___: aStmt bound: boundNames [
+	"How the class-body statement aStmt stands with the IR helper (plan P3.4):
+	nil for a DECLARATIVE statement, which ___irClassHelperReason___:
+	judges itself (a def, a nested class, a NAME = value or annotated-name
+	binding, a constant expression); #runtime for a statement CPython runs for
+	its effect that the IR backend builds; otherwise the census row that refuses
+	the class (and so its def).
 
-	Conservative where it is cheap to be: a method's DEFAULTS are walked as
-	deferred along with its annotations, though a default is evaluated
-	eagerly.  Over-reporting only refuses a method the text path compiles
-	correctly anyway."
+	The walk emits a runtime statement in one of three ways, each through the
+	emitter: a class-body ``if'' (emitClassBodyIf:on:), a ``f.attr = v'' on a
+	sibling def (emitMethodAttributeAssign:on:), and every other one through
+	the statement's own emitter (ClassBuildIREmitter >> statementNode:), under
+	the class-body runtime class when it can bind a name.  That covers every
+	assignment the attribute pairs cannot express -- through an attribute or
+	a subscript, a mixed chain, a starred or mixed unpack, an augmented store
+	through an attribute or subscript (#2304, #2340) -- which the walk used
+	to drop, and which stayed text then so the IR helper did not drop it too."
 
-	^ self ___irCollectDeferredReads___: aNode into: aSet deferred: deferredBool valueDefs: false
-
-]
-
-{ #category : 'Grail-IR Codegen' }
-ClassDefAst >> ___irCollectDeferredReads___: aNode into: aSet deferred: deferredBool valueDefs: valueDefsBool [
-	"___irCollectDeferredReads___:into:deferred:, and when valueDefsBool is
-	true a def met on the way is a VALUE -- a def in a class-body ``if'' or
-	loop, built as a closure in the class build rather than compiled as a
-	method -- whose body reads a captured name the way a lambda's does, so it
-	is walked as deferred too."
-
-	aNode isNil ifTrue: [^ self].
-	aNode isString ifTrue: [^ self].
-	(aNode isKindOf: NameAst) ifTrue: [
-		deferredBool ifTrue: [aSet add: aNode id asSymbol].
-		^ self].
-	(aNode isKindOf: SequenceableCollection) ifTrue: [
-		aNode do: [:e |
-			self ___irCollectDeferredReads___: e into: aSet deferred: deferredBool
-				valueDefs: valueDefsBool].
-		^ self].
-	(aNode isKindOf: AbstractNode) ifFalse: [^ self].
-	(aNode isKindOf: FunctionDefAst) ifTrue: [
-		"The BODY of a method reads through the cell.  Decorators run now; the
-		signature's annotations run later."
-		self ___irCollectDeferredReads___: aNode decorator_list into: aSet deferred: deferredBool
-			valueDefs: valueDefsBool.
-		self ___irCollectDeferredReads___: aNode args into: aSet deferred: true
-			valueDefs: valueDefsBool.
-		self ___irCollectDeferredReads___: aNode returns into: aSet deferred: true
-			valueDefs: valueDefsBool.
-		valueDefsBool ifTrue: [
-			self ___irCollectDeferredReads___: aNode body into: aSet deferred: true
-				valueDefs: valueDefsBool].
-		^ self].
-	((aNode isKindOf: LambdaAst) or: [aNode isKindOf: GeneratorExpAst]) ifTrue: [
-		aNode class allInstVarNames doWithIndex: [:nameSym :i |
-			nameSym == #parent ifFalse: [
-				self ___irCollectDeferredReads___: (aNode instVarAt: i) into: aSet deferred: true
-					valueDefs: valueDefsBool]].
-		^ self].
-	(aNode isKindOf: AnnAssignAst) ifTrue: [
-		self ___irCollectDeferredReads___: aNode annotation into: aSet deferred: true
-			valueDefs: valueDefsBool.
-		self ___irCollectDeferredReads___: aNode target into: aSet deferred: deferredBool
-			valueDefs: valueDefsBool.
-		self ___irCollectDeferredReads___: aNode value into: aSet deferred: deferredBool
-			valueDefs: valueDefsBool.
-		^ self].
-	aNode class allInstVarNames doWithIndex: [:nameSym :i |
-		nameSym == #parent ifFalse: [
-			self ___irCollectDeferredReads___: (aNode instVarAt: i) into: aSet deferred: deferredBool
-				valueDefs: valueDefsBool]].
-	^ self
-
-]
-
-{ #category : 'Grail-IR Codegen' }
-ClassDefAst >> ___irCollectHelperDeferredReads___: aClassDef into: aSet [
-	"Add to aSet every name the class build of aClassDef reads LATE -- in a
-	lambda or generator expression, an annotation, a method's signature, the
-	body of a def built as a value -- recursing into the classes nested in its
-	body, which a text helper builds inline (___irReadsCarriedLateInTextHelper___:)."
-
-	| stmts |
-	stmts := (aClassDef body isNil or: [aClassDef body body isNil])
-		ifTrue: [#()]
-		ifFalse: [aClassDef body body].
-	(stmts isKindOf: SequenceableCollection) ifFalse: [
-		^ self ___irCollectDeferredReads___: aClassDef body into: aSet deferred: false
-			valueDefs: true].
-	stmts do: [:s |
-		(s isKindOf: FunctionDefAst)
-			ifTrue: [self ___irCollectDeferredReads___: s into: aSet deferred: false]
-			ifFalse: [(s isKindOf: ClassDefAst)
-				ifTrue: [
-					s ___irHeaderNodesDo___: [:n |
-						self ___irCollectDeferredReads___: n into: aSet deferred: false valueDefs: true].
-					self ___irCollectHelperDeferredReads___: s into: aSet]
-				ifFalse: [
-					self ___irCollectDeferredReads___: s into: aSet deferred: false valueDefs: true]]]
+	| reason |
+	((aStmt isKindOf: FunctionDefAst) or: [aStmt isKindOf: ClassDefAst]) ifTrue: [^ nil].
+	((aStmt isKindOf: ExprAst) and: [aStmt value isKindOf: ConstantAst]) ifTrue: [^ nil].
+	"A statement storing a name the body declares ``global'' or ``nonlocal''
+	(plan P3.5): a pending statement the walk builds with its own emitter
+	OUTSIDE the class-body runtime class, so the store goes to the module or
+	to the helper's copy of the carried capture (then out through its setter),
+	as the text's does."
+	((self ___classBodyNonlocalTargetNames___: aStmt) isEmpty not
+		or: [(self ___classBodyGlobalTargetNames___: aStmt) isEmpty not]) ifTrue: [
+			"Its name targets are the declared names, not class-body reads:
+			only the value is judged (``__class__ = 42'' under ``global'' or
+			``nonlocal __class__'', test_super)."
+			reason := (((aStmt isKindOf: AssignAst) or: [aStmt isKindOf: AugAssignAst])
+					and: [(aStmt isKindOf: AssignAst)
+						ifTrue: [aStmt targets allSatisfy: [:tg | tg isKindOf: NameAst]]
+						ifFalse: [aStmt target isKindOf: NameAst]])
+				ifTrue: [(self ___irClassBodyValueReason___: aStmt value bound: boundNames)
+					ifNotNil: [:r | 'runtime:' , r]]
+				ifFalse: [self ___irClassBodyRuntimeReason___: aStmt bound: boundNames].
+			^ reason isNil ifTrue: [#runtime] ifFalse: [('irHelper:declared:' , reason) asSymbol]].
+	((aStmt isKindOf: AssignAst)
+		and: [aStmt targets allSatisfy: [:t | t isKindOf: NameAst]]) ifTrue: [
+			"A global- or nonlocal-declared target is refused below with its
+			declaration."
+			^ nil].
+	((aStmt isKindOf: AnnAssignAst) and: [aStmt target isKindOf: NameAst]) ifTrue: [^ nil].
+	"A ``global'' or ``nonlocal'' DECLARATION emits nothing (plan P3.5).  The
+	statements that store a declared name are pending statements, built by
+	their own emitter OUTSIDE the class-body runtime class: a ``global'' one
+	stores the module binding, a ``nonlocal'' one the helper's copy of the
+	carried capture, which ___emitCarriedNonlocalWriteBack___:on: then pushes
+	out through the setter block (``__class__'' writes the enclosing class's
+	cell instead, ___emitNonlocalClassCellWrite___:on:).  A name the helper
+	cannot reach refuses the whole def (classDef:outerBinding)."
+	((aStmt isKindOf: GlobalAst) or: [aStmt isKindOf: NonlocalAst]) ifTrue: [^ nil].
+	"A ``type X = V'' alias (plan P3.5): the walk builds it as the assignment
+	the parser gave it, under the class-body runtime class, so X is stored on
+	the class; V is a lazy thunk whose names read the class namespace through
+	the annotation-scope read (NameAst >> ___emitIRAnnotationScopeClassRead___:
+	on:)."
+	(aStmt isKindOf: TypeAliasAst) ifTrue: [
+		reason := self ___irClassBodyValueReason___:
+				(aStmt assign isNil ifTrue: [aStmt value] ifFalse: [aStmt assign value])
+			bound: boundNames.
+		^ reason isNil ifTrue: [#runtime] ifFalse: [('irHelper:typeAlias:' , reason) asSymbol]].
+	"An ``import'' binds through its attribute pairs, whose values the import
+	statement builds through IR too (RawSmalltalkAst >> ___emitIRValueOn___:,
+	plan P3.7).  A star import cannot stand in a class body."
+	((aStmt isKindOf: ImportAst) or: [aStmt isKindOf: ImportFromAst]) ifTrue: [
+		^ ((aStmt isKindOf: ImportFromAst) and: [aStmt wasStarImport])
+			ifTrue: [#'irHelper:import:star']
+			ifFalse: [nil]].
+	(aStmt isKindOf: IfAst) ifTrue: [
+		reason := self ___irClassBodyIfReason___: aStmt bound: boundNames.
+		^ reason isNil ifTrue: [#runtime] ifFalse: [('irHelper:' , reason) asSymbol]].
+	((self ___methodAttributeAssigns___) includesIdentical: aStmt) ifTrue: [
+		(self ___irClassBodyValueReason___: aStmt value bound: boundNames)
+			ifNotNil: [:r | ^ ('irHelper:assignTarget:' , r) asSymbol].
+		^ #runtime].
+	(aStmt isKindOf: ExprAst) ifTrue: [
+		(self ___irClassBodyValueReason___: aStmt value bound: boundNames)
+			ifNotNil: [:r | ^ ('irHelper:expression:' , r) asSymbol].
+		^ #runtime].
+	((self ___isClassBodyDeleteStatement___: aStmt)
+		or: [self ___isClassBodyRuntimeStatement___: aStmt]) ifTrue: [
+			reason := self ___irClassBodyRuntimeReason___: aStmt bound: boundNames.
+			reason isNil ifTrue: [^ #runtime].
+			^ ((aStmt isKindOf: AnnAssignAst)
+				ifTrue: ['irHelper:annotation:target:' , reason]
+				ifFalse: [(aStmt isKindOf: AssignAst)
+					ifTrue: ['irHelper:assignTarget:' , reason]
+					ifFalse: ['irHelper:controlFlow:' , reason]]) asSymbol].
+	"A plain unpack, ``a, b = v'' (plan P3.7): its attribute pairs are the
+	synthetic ``v[i]'' subscripts AssignAst >> classBodyAttributePairs makes,
+	class-body values like any other.  Every other assignment is a runtime
+	statement, above."
+	(aStmt isKindOf: AssignAst) ifTrue: [
+		reason := self ___irClassBodyValueReason___: aStmt value bound: boundNames.
+		^ reason isNil ifTrue: [nil] ifFalse: [('irHelper:assign:' , reason) asSymbol]].
+	"A ``del'' of a name the body binds with a def or a nested class: the walk
+	emits nothing for it on either path (___isClassBodyDeleteStatement___:,
+	the Flask NullSession decision), so the IR helper builds it as the same
+	no-op (plan P3.7)."
+	(aStmt isKindOf: DeleteAst) ifTrue: [^ nil].
+	^ ('irHelper:controlFlow:' , aStmt class name asString) asSymbol
 
 ]
 
@@ -3170,28 +3719,17 @@ ClassDefAst >> ___irCollectNonlocalNames___: aNode into: aSet [
 ]
 
 { #category : 'Grail-IR Codegen' }
-ClassDefAst >> ___irDeferredReadsOfNonlocalBelow___ [
-	"The names declared ``nonlocal'' below this class that class-level code
-	reads in a DEFERRED scope -- a lambda, a generator expression, or an
-	annotation (PEP 649 defers every one, a method's parameter and return
-	annotations included).  Method BODIES are not walked: they read a carried
-	name through its reader block, which is correct.
+ClassDefAst >> ___irConstantBlockOf___: aLeaf on: aBuilder [
+	"``[:c | [c]] value: <aLeaf>'' -- a block answering what aLeaf holds NOW.
+	The self-name cell a caller stores after the decorators (#2387) holds the
+	decorated class this way, because the caller's variable is a temp every
+	class statement of the frame shares: the text's ``[C]'' reads a block temp
+	of the class statement's own, made afresh each time it runs."
 
-	Eligibility must not raise, so an unexpected error answers a non-empty
-	set: refusing falls back to the text path, which is always safe."
-
-	| nonlocals reads |
-	^ [nonlocals := (self ___irNonlocalNamesBelow___: body)
-			reject: [:n | n asString = '__class__'].
-		nonlocals isEmpty
-			ifTrue: [Set new]
-			ifFalse: [
-				reads := Set new.
-				self ___irCollectDeferredReads___: body into: reads deferred: false.
-				nonlocals select: [:n | reads includes: n asSymbol]]]
-		on: Error do: [:ex |
-			(ex isKindOf: AlmostOutOfStackError) ifTrue: [ex pass].
-			ex return: (Set with: #'<eligibility walk failed>')]
+	| outer |
+	outer := aBuilder blockWithArg: #'___irCellValue___' do: [:argLeaf |
+		aBuilder add: (aBuilder inBlockDo: [aBuilder add: (aBuilder var: argLeaf)])].
+	^ aBuilder send: #'value:' to: outer with: { aBuilder var: aLeaf } env: 0
 
 ]
 
@@ -3213,6 +3751,12 @@ ClassDefAst >> ___irEligibleStatementLocals___: localNames [
 	Refused shapes are named for the census (``classDef:...''); see
 	___irMethodLocalClassReason___:."
 
+	"A class a class-body loop, ``try'' or ``with'' binds is judged as the
+	nested class it is built as (plan P3.7, ___emitIRClassBodyRuntimeClassOn___:)."
+	self ___inClassBodyRuntimeScope___ ifTrue: [
+		^ (self ___directlyEnclosingClassDef___
+			___irNestedClassReason___: self
+			bound: self ___directlyEnclosingClassDef___ ___irClassBodyBoundNames___) isNil].
 	^ (self ___irMethodLocalClassReason___: localNames) isNil
 
 ]
@@ -3257,29 +3801,6 @@ ClassDefAst >> ___irEnclosingFunctionDef___ [
 			ifTrue: [^ node].
 		node := node parent].
 	^ nil
-
-]
-
-{ #category : 'Grail-IR Codegen' }
-ClassDefAst >> ___irHeaderHasWalrus___ [
-	"Does a walrus appear anywhere in this class statement's header -- its
-	decorators, bases or keyword values?  See ___irMethodLocalClassReason___:
-	(``classDef:headerWalrus'').  Over-approximates on purpose: a walrus in a
-	lambda inside a decorator binds the lambda's own local, but refusing that
-	too costs only a text compile of a shape nothing in the corpus writes."
-
-	| isWalrus |
-	isWalrus := [:n | n isKindOf: NamedExprAst].
-	(decorator_list ifNil: [#()]) do: [:d |
-		((d isKindOf: AbstractNode) and: [d ___anyDescendantSatisfies___: isWalrus])
-			ifTrue: [^ true]].
-	(bases ifNil: [#()]) do: [:b |
-		((b isKindOf: AbstractNode) and: [b ___anyDescendantSatisfies___: isWalrus])
-			ifTrue: [^ true]].
-	(keywords ifNil: [#()]) do: [:k |
-		((k isKindOf: AbstractNode) and: [k ___anyDescendantSatisfies___: isWalrus])
-			ifTrue: [^ true]].
-	^ false
 
 ]
 
@@ -3331,33 +3852,45 @@ ClassDefAst >> ___irHeaderNodesDo___: aBlock [
 ]
 
 { #category : 'Grail-IR Codegen' }
-ClassDefAst >> ___irHelperEmitContext___: carriedNames curPos: declaresCurPos do: aBlock [
+ClassDefAst >> ___irHelperEmitContext___: carriedNames do: aBlock [
 	"Evaluate aBlock, which emits this class's build for its method-local
-	helper -- as text or through IR -- in the context both helpers are built
-	in: the carried captures routed through the passed reader blocks
+	helper through IR, in the context the helper is built in: the carried
+	captures routed through the passed reader blocks
 	(___irWithCaptureCellMap___:do:), the class-method seam turned off so the
 	body's defs are compiled-text sources (___irEmitClassBodyAsTextDo___:),
-	and the decorator emits told whether the helper declares ``___curPos___''
-	(declaresCurPos).  The TEXT helper declares one for a body with control
-	flow; the IR helper never does (ClassBuildIREmitter >> curPos:)."
+	and the decorator emits told that the helper declares no ``___curPos___''
+	(ClassBuildIREmitter >> curPos:).  The compiled-text helper plan P3.7c
+	deleted declared one for a body with control flow."
 
 	^ self ___irWithCaptureCellMap___: carriedNames do: [
 		self ___irEmitClassBodyAsTextDo___: [ | savedCurPos |
-			"Whether the helper declares ``___curPos___'' (see
-			___irHelperSourceWithSelector___:carrying:): the decorator emits ask
-			before storing one (#1406)."
+			"The helper declares no ``___curPos___'': the decorator emits ask
+			before storing one (#1406, AbstractLocationNode >>
+			___curPosStoreAvailable___)."
 			savedCurPos := SessionTemps current at: #'___grailIRHelperHasCurPos___' otherwise: nil.
-			SessionTemps current at: #'___grailIRHelperHasCurPos___' put: declaresCurPos.
+			SessionTemps current at: #'___grailIRHelperHasCurPos___' put: false.
 			aBlock ensure: [
 				SessionTemps current at: #'___grailIRHelperHasCurPos___' put: savedCurPos]]]
 
 ]
 
 { #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irHelperPreNodes___ [
+	"The header nodes the IR helper takes as its ``___irPre___'' argument: the
+	bases and the keyword values of ___irHeaderNodes___, in that order.  Not
+	the decorators: the helper's caller evaluates them with the rest of the
+	header and applies them itself (#2387)."
+
+	^ self ___irHeaderNodes___ reject: [:n | self ___irIsDecoratorNode___: n]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___irHelperSelector___: carriedNames [
-	"The private selector the class statement's compiled-text helper is
-	installed under -- unary when the class captures nothing, one-keyword
-	(``...___: <Array of captured values>'') when it does.  Derived from the
+	"The private selector the class statement's helper is installed under,
+	before ___irHelperSelector___:pre: adds the header argument -- unary when
+	the class captures nothing, ``...___:setters:'' (the reader and setter
+	blocks of the captured values) when it does.  Derived from the
 	class's source offset and Python name, so re-building the same method twice
 	reuses one selector instead of littering the class's method dictionary with
 	a fresh one per build."
@@ -3388,134 +3921,10 @@ ClassDefAst >> ___irHelperSelector___: carriedNames pre: hasPre [
 ]
 
 { #category : 'Grail-IR Codegen' }
-ClassDefAst >> ___irHelperSourceWithSelector___: aSelector carrying: carriedNames [
-	"The helper method's source: the class emit's own text, wrapped in a unary
-	method that declares the class variable plus the body's codegen helper
-	temps and answers the class.
+ClassDefAst >> ___irIsDecoratorNode___: aNode [
+	"Is aNode, one of ___irHeaderNodes___, a class decorator?"
 
-	The class emit is generated with the class-method seam SUPPRESSED
-	(___irEmitClassBodyAsTextDo___:), so the body's defs are the plain
-	``<cls> ___compileMethod: '<source>' '' statements the flag-off path emits.
-	Registering them for a deferred IR build would register them TWICE for a
-	class-body method (whose text twin is generated anyway, as the fallback
-	literal of its own install statement) and, for either seam, would leave
-	entries whose install statement runs -- if it runs at all -- long after
-	importlib's end-of-module purge has dropped them.  The inner class's
-	methods are a later cut, and this way they behave exactly as flag-off."
-
-	| out emitted stream shift |
-	"The census row P3 retires: a class statement whose enclosing def is IR
-	but whose own build is this compiled text."
-	importlib ___irCensusOn___ ifTrue: [
-		importlib ___irCensusNote___: #'th:helper'
-			module: importlib ___irCensusModuleName___ def: name asString count: 1].
-	emitted := self ___irHelperEmitContext___: carriedNames
-		curPos: self ___irClassBodyStatementsAreSimple___ not do: [
-		stream := PrettyWriteStream on: Unicode7 new.
-		self printSmalltalkOn: stream.
-		stream contents].
-	"The helper deliberately declares NO ``___curPos___''.  The class emit does
-	not store one for the shapes ___irMethodLocalClassReason___: admits -- the
-	enclosing statement's stamp is the enclosing method's -- and declaring the
-	temp anyway would make PyFrame>>___namesIncludeCodegenMarker___: read the
-	helper as a PYTHON frame and put a phantom entry in every traceback through
-	it.  If some shape ever did need it, the reference is an undeclared
-	identifier and the compile below fails, which is a fallback to text.
-	(A textual scan for the name is NOT the test: every class-body method's
-	source is a string literal in this text and carries its own ___curPos___.)"
-	out := WriteStream on: String new.
-	carriedNames isEmpty
-		ifTrue: [out nextPutAll: aSelector asString]
-		ifFalse: [
-			| base colon |
-			base := aSelector asString.
-			colon := base indexOf: $:.
-			colon > 0 ifTrue: [base := base copyFrom: 1 to: colon - 1].
-			out nextPutAll: base;
-				nextPutAll: ': ___irCaptured___ setters: ___irSetters___'].
-	out lf.
-	"The class's own NAME, which the emit below assigns once the class is
-	complete (___buildsIntoBlockTemp___) and the helper answers.  When the
-	class reads that name, it is also a carried capture, whose identifier temp
-	below already declares it -- holding the enclosing binding until the
-	class is bound, as CPython's class body sees it."
-	out tab; nextPutAll: '|'.
-	(carriedNames anySatisfy: [:c |
-		(self ___enclosingScopeIdentifierFor___: c asSymbol) = self ___stBindName___])
-			ifFalse: [out space; nextPutAll: self ___stBindName___].
-	carriedNames doWithIndex: [:c :i |
-		out space; nextPutAll: '___irCell_'; print: i; nextPutAll: '___';
-			space; nextPutAll: '___irSetter_'; print: i; nextPutAll: '___';
-			space; nextPutAll: (self ___enclosingScopeIdentifierFor___: c asSymbol)].
-	self ___classBodyHelperTemps___ do: [:t | out space; nextPutAll: t asString].
-	"``___curPos___'' FOR A BODY WITH CONTROL FLOW.  A class body's declarative
-	statements -- defs, nested classes, a docstring, a plain or annotated
-	assignment -- are emitted by ClassDefAst's own branches and stamp no
-	position; the enclosing statement's stamp is the enclosing method's.  An
-	``if'', ``for'', ``with'', ``try'', ``del'' or augmented assignment falls
-	through to the ORDINARY statement emitters, which store one, so the temp
-	has to exist or the helper does not compile.
-
-	DECLARED ONLY WHEN THE BODY HAS ONE, so a declarative body's helper is
-	unchanged.  It used to be declared never, and this method's comment
-	recorded the reason: the temp is what PyFrame>>___namesIncludeCodegenMarker___:
-	reads to decide a frame is generated Python, so declaring it everywhere
-	would have made every class-body helper answer to that walk.  Here it is
-	the honest answer -- a body with control flow IS running Python
-	statements, and the frame now carries a name and a position map to match
-	(___irHelperSourceWithSelector___:)."
-	self ___irClassBodyStatementsAreSimple___ ifFalse: [
-		out space; nextPutAll: '___curPos___'].
-	out nextPutAll: ' |'; lf.
-	"THE CAPTURES ARRIVE AS READER BLOCKS, one per name, in
-	___irCarriedCaptureNames___:'s sorted order.  Each gets two temps and they
-	answer different questions:
-
-	  * ``___irCell_<i>___'' holds the block, and the class's cell body calls it
-	    (___emitCellReaderFor___:on:), so a method-body read sees what the
-	    enclosing binding holds AT READ TIME -- by reference, as CPython's cell
-	    and the text's ``[x]'' both are;
-	  * the enclosing-scope IDENTIFIER temp holds the value the block answers
-	    NOW, for the reads the class emit makes eagerly at class-creation time
-	    (a base expression, a class attribute's value, a method's def-time
-	    default), which is exactly when the text evaluates them too.  The read
-	    is unguarded on both sides, so an unbound binding answers nil here
-	    rather than raising -- again what the text does."
-	carriedNames doWithIndex: [:c :i |
-		out tab; nextPutAll: '___irCell_'; print: i;
-			nextPutAll: '___ := ___irCaptured___ @env0:at: '; print: i;
-			nextPutAll: '.'; lf.
-		out tab; nextPutAll: '___irSetter_'; print: i;
-			nextPutAll: '___ := ___irSetters___ @env0:at: '; print: i;
-			nextPutAll: '.'; lf.
-		out tab; nextPutAll: (self ___enclosingScopeIdentifierFor___: c asSymbol);
-			nextPutAll: ' := ___irCell_'; print: i;
-			nextPutAll: '___ @env0:value.'; lf].
-	"THE POSITION MAP THE CLASS EMIT JUST BUILT, carried into the helper as the
-	trailing comment a traceback reads (PrettyWriteStream>>mapCommentShiftedBy:).
-
-	Without it the helper's frame has no derivable Python line, and
-	___tracebackLineForMethod___: answers nil -- which the capture walk reads as
-	``not a Python frame'' and skips.  So an exception raised while the class
-	BODY runs lost its line entirely: the innermost entry became the enclosing
-	method suspended at the ``class C:'' statement.  Measured on a class body
-	whose attribute value divides by zero, against CPython's two frames:
-
-	    CPython     make @ 9 ``class C:''   +   C @ 11 ``b = 1 // 0''
-	    Grail text  make @ 11 ``b = 1 // 0''    (the body is inlined in make)
-	    Grail IR    make @ 9 ``class C:''       (the line is GONE)
-
-	The text reads its line from the ENCLOSING method's map, which covers the
-	inlined class build; the helper is a method of its own and needs its own.
-
-	SHIFTED by the prologue written above, which is exactly what the shift
-	argument is for: every offset the map records is relative to the class
-	emit's own stream, and the prologue moves all of them."
-	shift := out contents size.
-	out nextPutAll: emitted.
-	out lf; tab; nextPutAll: '^ '; nextPutAll: self ___stBindName___.
-	stream ifNotNil: [out nextPutAll: (stream mapCommentShiftedBy: shift)].
-	^ out contents
+	^ decorator_list notNil and: [decorator_list anySatisfy: [:d | d == aNode]]
 
 ]
 
@@ -3530,6 +3939,20 @@ ClassDefAst >> ___irIsInsideAFunctionScope___: aNode [
 		((n isKindOf: FunctionDefAst) or: [n isKindOf: LambdaAst]) ifTrue: [^ true].
 		n := n parent].
 	^ false
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irMapsDecoratorNode___: aNode [
+	"Can a decorator's application be stamped at aNode -- ClassBuildIREmitter >>
+	mapDecorator:of:do:'s test, for a caller that builds the application on a
+	plain builder (___irApplyDecorators___:to:on:)?  A node parsed out of an
+	f-string is not mapped."
+
+	^ aNode notNil
+		and: [(aNode respondsTo: #beginPosition)
+		and: [aNode beginPosition notNil
+		and: [aNode ___hasFragmentPositions___ not]]]
 
 ]
 
@@ -3553,8 +3976,12 @@ ClassDefAst >> ___irMethodAnnotationLocalReads___: localNames [
 
 { #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___irMethodLocalClassReason___: localNames [
-	"Why this class statement cannot travel as a compiled-text helper, as a
-	Symbol, or nil when it can.  Each exit is a census row.
+	"Why this class statement cannot travel as a helper method of the
+	enclosing IR def, as a Symbol, or nil when it can.  Each exit is a census
+	row, and refuses the WHOLE def, which is then compiled from text.  The
+	helper is always built through IR (___irClassHelperReason___:); a class
+	it cannot build refuses here as ``classDef:irHelper:<reason>'' (plan
+	P3.7c, which deleted the compiled-text helper that took such a class).
 
 	The conditions are all about what the helper's frame can and cannot see.
 	The helper is a plain unary method: it takes no arguments, so anything the
@@ -3606,19 +4033,20 @@ ClassDefAst >> ___irMethodLocalClassReason___: localNames [
 	(self ___classBodyOuterBindingUnreachableNames___: localNames) isEmpty
 		ifFalse: [^ #'classDef:outerBinding'].
 	self ___classBodyWalrusNames___ isEmpty ifFalse: [^ #'classDef:walrus'].
-	"A walrus in the class HEADER -- a decorator, a base, a keyword value
-	(``@d := deco'', ``metaclass=(mk := Meta)'', test_grammar's
-	test_classdef) -- binds a local of the ENCLOSING def, and the header is
-	evaluated in the helper's frame, where that local is not a temp: the
-	helper failed to compile with ``undefined symbol d'' (#2170).  The capture
-	tests above see only READS of enclosing locals, so it refuses -- but only
-	for a class whose helper is still compiled from text.  When the helper is
-	built through IR (P3.2, ___irClassHelperTextReason___: answers nil), the
-	header is evaluated by the enclosing IR method itself (___irHeaderNodes___),
-	which binds the walrus target like any other store."
-	(self ___irHeaderHasWalrus___
-		and: [(self ___irClassHelperTextReason___: localNames) notNil])
-			ifTrue: [^ #'classDef:headerWalrus'].
+	"A class the IR helper cannot build refuses its def (plan P3.7c): there is
+	no compiled-text helper to take it any more, so the whole def is compiled
+	from text, class and all.  Asked BEFORE the capture tests below, which are
+	about what a helper's frame can reach, because the rows that used to
+	refuse only a class on the text helper -- a walrus in the header (#2170,
+	``classDef:headerWalrus''), a late read of a carried ``nonlocal'' or of a
+	carried name, an annotation reading an enclosing local
+	(``classDef:deferredReadOfNonlocal'', ``classDef:deferredAnnotationRead'',
+	``classDef:deferredRead'', #2292) -- are all answered by this one: the IR
+	helper evaluates the header in the enclosing IR method (___irHeaderNodes___)
+	and reads every carried name through its reader block, so none of them
+	refuses a class it builds."
+	(self ___irClassHelperReason___: localNames) ifNotNil: [:r |
+		^ ('classDef:' , r) asSymbol].
 	"A ``nonlocal'' anywhere below (in a body method, not just at class-body
 	level) makes the text emit a SETTER cell -- ``___cellSetter_x___ put:
 	[:v | x := v]'' -- which writes the ENCLOSING frame's temp.  The helper's
@@ -3642,48 +4070,6 @@ ClassDefAst >> ___irMethodLocalClassReason___: localNames [
 			or: [(self ___irCarriedCaptureNames___: localNames)
 				anySatisfy: [:c | c asString = n asString]]])
 				ifFalse: [^ #'classDef:nonlocalNotCarried'].
-	"A carried ``nonlocal'' READ LATER from class level.  The helper hands a
-	carried name in as a reader block, and methods read through it -- by
-	reference, so they see the enclosing binding at read time.  But the helper
-	ALSO seeds a temp of the name's own spelling from that block once, on
-	entry, for the reads the class emit makes EAGERLY (a base, an attribute's
-	value, a def-time default): correct for those, because they run then.
-	Class-level code that runs LATER reads that temp too -- a lambda, a lazy
-	generator expression, and since PEP 649 every annotation -- and gets the
-	value from when the class statement ran.  Measured under IR:
-	``x = 1; class C: nonlocal x; grab = lambda: x'' then ``x = 5'' answered
-	C.grab() == 1 where CPython and the text path answer 5, and a name bound
-	only after the class raised UnboundLocalError (test_annotationlib's
-	nonlocal-in-class ForwardRef: NameError).  Refused until the emit reads
-	those through the block as well."
-	"...and a TEXT helper only (plan P3.5): the IR helper reads every carried
-	name through its reader block, from a lambda as from the class body
-	(ClassBuildIREmitter >> carriedLeaf:cell:setter:), so it sees the enclosing
-	binding at read time.  The text helper still reads the seeded temp."
-	((self ___irDeferredReadsOfNonlocalBelow___ isEmpty)
-		or: [(self ___irClassHelperTextReason___: localNames) isNil])
-			ifFalse: [^ #'classDef:deferredReadOfNonlocal'].
-	"A class-body ANNOTATION is a deferred read of the same kind: PEP 649
-	evaluates it through __annotate__ when asked, not when the class statement
-	runs, so it must see an enclosing binding as it is THEN.  ``class X: y:
-	undefined'' followed by ``undefined = int'' answers {'y': int} in CPython and
-	on the text path; the helper's seeded temp answered UnboundLocalError
-	(test_typing test_deferred_annotations).  An annotation naming ANY enclosing
-	local refuses -- AnnAssignAst's read walk skips annotations, so such a name
-	may not be among the carried captures at all."
-	"Text helper only, as above: the IR helper's annotate block reads the
-	carried reader block, and ___irClassCapturedNames___: carries every name an
-	annotation reads (plan P3.5)."
-	((self ___irClassAnnotationLocalReads___: localNames) isEmpty
-		or: [(self ___irClassHelperTextReason___: localNames) isNil])
-			ifFalse: [^ #'classDef:deferredAnnotationRead'].
-	"Any other carried name the class build reads LATE -- in a lambda, a
-	generator expression, a def built as a value -- is the same defect in a
-	text helper: it closes over the seeded temp (#2292).  Refused for a text
-	helper, so the enclosing def is text and reads the binding itself; the IR
-	helper reads it through the reader block."
-	(self ___irReadsCarriedLateInTextHelper___: localNames)
-		ifTrue: [^ #'classDef:deferredRead'].
 	"Captured enclosing locals (cut 77).  A capture is carried only when it
 	cannot CHANGE after the class statement -- the text's cell is a block, read
 	by reference -- which is what an enclosing PARAMETER that the body never
@@ -3715,9 +4101,73 @@ ClassDefAst >> ___irMethodLocalClassReason___: localNames [
 ]
 
 { #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irModuleClassReason___ [
+	"Why this MODULE-LEVEL class statement cannot be built through an IR
+	helper of the module body's seam (P4.4b), as the tail of a census row
+	(``msr:class:<why>''), or nil when it can.  The method-local helper's
+	shapes (___irClassHelperReason___:), judged with no enclosing locals --
+	at module scope every name the body does not bind is a module global --
+	and the module-level refusals of their own:
+
+	  * ``walrus'': a class-body walrus (plan row H, P4.4f), which neither
+	    helper builds yet;
+	  * ``typeParams'': a PEP 695 class, which the parser rewrites before it
+	    gets here (P4.4e);
+	  * ``doit'': an exec or eval doit, which has no module class.
+
+	The header is judged by the seam beside this (ModuleBodySeam class >>
+	irRefusalOf:)."
+
+	ModuleAst compilingDoitScope notNil ifTrue: [^ #'class:doit'].
+	CallAst moduleClassBeingCompiled isNil ifTrue: [^ #'class:noModule'].
+	(type_params isNil or: [type_params isEmpty]) ifFalse: [^ #'class:typeParams'].
+	self ___classBodyWalrusNames___ isEmpty ifFalse: [^ #'class:walrus'].
+	(self ___irClassHelperReason___: Set new) ifNotNil: [:r | ^ ('class:' , r) asSymbol].
+	^ nil
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irModuleHelperEmitContextDo___: aBlock [
+	"Evaluate aBlock, which emits a MODULE-LEVEL class's build for its IR
+	helper (P4.4b), in the module body's own emit context with one change:
+	the decorator emits are told the helper declares no ``___curPos___''
+	(AbstractLocationNode >> ___curPosStoreAvailable___), since an IR method
+	derives its positions from its step points.
+
+	Unlike a method-local class's helper (___irHelperEmitContext___:do:) the
+	class-method seam is NOT turned off: a module-level class registers its
+	defs for their IR build while its emit is the module's own, which this
+	is, and its build installs them through ___irInstallDef:, as the text
+	arm's does (importlib class >> ___irClassSeamEnabled___).  It carries no
+	captures, so there is no capture cell map either."
+
+	| savedCurPos |
+	savedCurPos := SessionTemps current at: #'___grailIRHelperHasCurPos___' otherwise: nil.
+	SessionTemps current at: #'___grailIRHelperHasCurPos___' put: false.
+	^ aBlock ensure: [
+		savedCurPos isNil
+			ifTrue: [SessionTemps current removeKey: #'___grailIRHelperHasCurPos___' ifAbsent: []]
+			ifFalse: [SessionTemps current at: #'___grailIRHelperHasCurPos___' put: savedCurPos]]
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irModuleHelperSelector___ [
+	"The selector a MODULE-LEVEL class's IR helper is installed under on the
+	module class (P4.4b): it captures nothing, and takes the header values as
+	its argument when there are bases or keywords.  The statement sends it
+	(___emitIRModuleClassStatementOn___:) and the seam measures it
+	(ModuleBodySeam >> ___classOverBudget:to:)."
+
+	^ self ___irHelperSelector___: #() pre: self ___irHelperPreNodes___ notEmpty
+
+]
+
+{ #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___irNestedClassReason___: aClassDef bound: boundNames [
-	"Why the class aClassDef, nested directly in this class's body, keeps this
-	class on the TEXT helper, as a census row, or nil when the IR backend builds
+	"Why the class aClassDef, nested directly in this class's body, refuses this
+	class (and so its def), as a census row, or nil when the IR backend builds
 	it through a helper of its own (plan P3.4, ___emitIRNestedClassWith___:).
 
 	Its header is evaluated in THIS body, so each decorator, base and keyword
@@ -3808,26 +4258,6 @@ ClassDefAst >> ___irReadLocalNamesInto___: aSet locals: localSet [
 ]
 
 { #category : 'Grail-IR Codegen' }
-ClassDefAst >> ___irReadsCarriedLateInTextHelper___: localNames [
-	"Is this class's helper compiled from TEXT, and does its build read a
-	carried name late (___irCollectHelperDeferredReads___:into:)?  Such a read
-	closes over the helper temp seeded once on entry and sees the enclosing
-	binding as it was then (#2292).  Eligibility must not raise: a failed walk
-	answers true, and refusing falls back to the text path."
-
-	| reads |
-	(self ___irClassHelperTextReason___: localNames) isNil ifTrue: [^ false].
-	^ [reads := Set new.
-		self ___irCollectHelperDeferredReads___: self into: reads.
-		(self ___irCarriedCaptureNames___: localNames) anySatisfy: [:c |
-			reads includes: c asSymbol]]
-		on: Error do: [:ex |
-			(ex isKindOf: AlmostOutOfStackError) ifTrue: [ex pass].
-			ex return: true]
-
-]
-
-{ #category : 'Grail-IR Codegen' }
 ClassDefAst >> ___irRefusalDetail___: localNames [
 	"The predicate is this reason's isNil, so a nil here means the two drifted:
 	an INVARIANT (P1.3)."
@@ -3876,6 +4306,15 @@ ClassDefAst >> ___irSelectorOfSource___: aMethodSource [
 	tokens do: [:t | (t last = $:) ifTrue: [sel nextPutAll: t]].
 	sel contents isEmpty ifTrue: [^ tokens first].
 	^ sel contents
+
+]
+
+{ #category : 'Grail-IR Codegen' }
+ClassDefAst >> ___irTempLeaf___: aSymbol on: aBuilder [
+	"The helper temp aSymbol of aBuilder's method (or closure), made once and
+	shared by every class statement there that needs it."
+
+	^ (aBuilder leafFor: aSymbol) ifNil: [aBuilder tempNamed: aSymbol]
 
 ]
 
@@ -3942,30 +4381,6 @@ ClassDefAst >> ___irWriteLocalNamesInto___: aSet locals: localSet [
 	attribute or an inner scope's local."
 
 	^ self
-
-]
-
-{ #category : 'Grail-Class Compilation' }
-ClassDefAst >> ___isClassBodyAttributeAssign___: stmt [
-	"True for a class-body assignment ``<NestedClass>.attr = value'' -- a runtime
-	mutation of a NESTED CLASS that CPython performs at class-definition time and
-	Grail otherwise drops (test_property's PropertyUnreachableAttributeNoName does
-	``cls.foo = property()'').
-
-	Deliberately NARROW: only when the mutated object is a class defined in THIS
-	class body.  A method-name target (``acreate_user.alters_data = True'',
-	Django) is NOT a class-body value -- emitting it would resolve the method name
-	to nothing and NameError -- so it stays dropped, as before.  Restricted to a
-	single attribute target for the same reason (a plain, resolvable statement)."
-
-	| tgt |
-	(stmt isKindOf: AssignAst) ifFalse: [^ false].
-	stmt targets size = 1 ifFalse: [^ false].
-	tgt := stmt targets first.
-	(tgt isKindOf: AttributeAst) ifFalse: [^ false].
-	(tgt value isKindOf: NameAst) ifFalse: [^ false].
-	^ self body body anySatisfy: [:s |
-		(s isKindOf: ClassDefAst) and: [s name asString = tgt value id asString]]
 
 ]
 
@@ -4052,10 +4467,32 @@ ClassDefAst >> ___isClassBodyRuntimeStatement___: aStatement [
 	ENCLOSING function's variable, not a class attribute, and has its own
 	enclosing-scope emit (___classBodyNonlocalTargetNames___:).  Without the
 	exclusion it would be emitted twice, once per pass, and the increment would
-	be applied to both the class and the outer binding."
-	((aStatement isKindOf: AugAssignAst)
-		and: [aStatement target isKindOf: NameAst]) ifTrue: [
-			^ (self ___classBodyNonlocalTargetNames___: aStatement) isEmpty].
+	be applied to both the class and the outer binding.
+
+	An augmented store through an ATTRIBUTE or a SUBSCRIPT -- ``ns.n += 1'',
+	``d['k'] += 1'' -- binds no class attribute, and CPython runs it all the
+	same: it was dropped whole, on every path (#2304, #2340)."
+	(aStatement isKindOf: AugAssignAst) ifTrue: [
+		^ (aStatement target isKindOf: NameAst) not
+			or: [(self ___classBodyNonlocalTargetNames___: aStatement) isEmpty]].
+	"An ASSIGNMENT the structural compile has no attribute pair for: any
+	target that is not a name or a plain unpack of names -- ``ns.a = 1'',
+	``d['k'] = 1'', ``a = d['k'] = 1'', ``x, *y = v'', ``u, ns.b = v''.  It
+	binds no class attribute the pairs can express, so the compile had
+	nothing to emit for it and dropped the statement whole, silently: the
+	attribute store never happened, nor did any name the statement binds
+	(#2304, #2340).  Emitted verbatim, like the statements below, so it
+	reaches AssignAst's own chain, unpack, attribute and subscript stores,
+	and a name it binds goes to the class's definitional store.
+
+	A single attribute target whose receiver is a def the body defined
+	earlier is one of these too; the walk stores it on the method
+	(emitMethodAttributeAssign:on:) rather than through its own emitter.  A
+	target the body declared ``nonlocal'' is excluded, as for the augmented
+	store above."
+	(aStatement isKindOf: AssignAst) ifTrue: [
+		^ aStatement classBodyAttributePairs isEmpty
+			and: [(self ___classBodyNonlocalTargetNames___: aStatement) isEmpty]].
 	"A bare EXPRESSION statement joins them for the same reason.  CPython
 	executes one at class-definition time -- it is how a class body calls
 	``vars().update({...})'' to define members computed at runtime (test_enum's
@@ -4093,22 +4530,6 @@ ClassDefAst >> ___isClassBodyRuntimeStatement___: aStatement [
 		or: [(aStatement isKindOf: AssertAst)
 		or: [(aStatement isKindOf: MatchAst)
 		or: [aStatement isKindOf: TypeAliasAst]]]]]]]
-
-]
-
-{ #category : 'Grail-Class Compilation' }
-ClassDefAst >> ___isClassBodySubscriptAssign___: stmt [
-	"True for a class-body assignment whose target is a SUBSCRIPT --
-	``locals()['x'] = 43'', ``Period['month_0'] = i * 30''.
-
-	Not a bare name, so it yields no classBodyAttributePairs, so the structural
-	compile had nothing to emit and DROPPED the statement whole: even
-	``class C: d = {}; d['a'] = 1'' left d empty, and the failure was silent.
-	CPython runs it at class-definition time like any other body statement."
-
-	(stmt isKindOf: AssignAst) ifFalse: [^ false].
-	stmt targets size = 1 ifFalse: [^ false].
-	^ stmt targets first isKindOf: SubscriptAst
 
 ]
 
@@ -5039,9 +5460,12 @@ ClassDefAst >> emitClassBodyIfBranch: aSuite on: e [
 		assigned two lines up.  Emitted verbatim under the class-body runtime
 		class, exactly as a for / while / try / with in the same branch is, so
 		it reaches AssignAst's own unpacking emit and each name is stored where
-		NameAst reads it from."
+		NameAst reads it from.  Most of them are runtime statements, emitted
+		above; what is left here is the plain unpack of names, which at the top
+		of the body has attribute pairs instead."
 		((stmt isKindOf: AssignAst)
-			and: [(stmt targets allSatisfy: [:t | t isKindOf: NameAst]) not]) ifTrue: [
+			and: [(stmt targets allSatisfy: [:t | t isKindOf: NameAst]) not
+			and: [(self ___isClassBodyRuntimeStatement___: stmt) not]]) ifTrue: [
 			| savedRuntimeClass |
 			savedRuntimeClass := CallAst classBodyRuntimeClass.
 			CallAst classBodyRuntimeClass: self ___stVarName___.
@@ -5491,7 +5915,7 @@ ClassDefAst >> emitMethodAnnotationsTableOn: e className: aClassName [
 ClassDefAst >> emitMethodAttributeAssign: anAssign on: e [
 	"``f.attr = value'' on a sibling DEF in the class body -- an attribute of the
 	FUNCTION, which CPython sets while the body runs.  Such statements were
-	dropped (see ___isClassBodyAttributeAssign___), so ``C.f.attr'' was
+	dropped, so ``C.f.attr'' was
 	missing.  pydantic marks its own initializer that way --
 	``__init__.__pydantic_base_init__ = True'' in BaseModel's body -- and,
 	finding no mark, took EVERY model for one with a custom __init__, so a
@@ -5572,16 +5996,25 @@ ClassDefAst >> emitMethodCodeTableOn: e className: aClassName [
 
 	Unconditional otherwise (no ``isEmpty ifTrue: [^ self]'' guard beyond the
 	no-defs case): unlike a docstring, EVERY def has a line number, so there is
-	no ``method without one'' to skip."
+	no ``method without one'' to skip.
 
-	| defs entries |
+	co_qualname is the def's LEXICAL qualified name -- the class's own, as
+	CallAst ___qualnameFor___:name: gives it (``f.<locals>.C'', ``O.I''), then
+	the def's name -- and UnboundMethod >> __qualname__ answers it.  It was
+	built from the bare class name, so a method of a nested or function-local
+	class had ``I.m'' where CPython has ``O.I.m'' (#2329).  Fixed here, at
+	compile time, it is also what a ``__qualname__ = ...'' in the class body
+	or a later ``C.__qualname__ = ...'' cannot change, as in CPython (#2331)."
+
+	| defs entries classQualname |
 	defs := self ___allFunctionDefs___ reject: [:def | def isOverloadStub].
 	defs isEmpty ifTrue: [^ self].
+	classQualname := CallAst ___qualnameFor___: self name: aClassName.
 	entries := OrderedCollection new.
 	defs do: [:def | | src |
 		src := WriteStream on: String new.
 		src nextPutAll: ' @env0:at: '''; nextPutAll: (self ___codeTableKeyFor___: def); nextPutAll: ''' put: '.
-		def emitPyCodeExprOn: src qualname: aClassName , '.' , def name asString.
+		def emitPyCodeExprOn: src qualname: classQualname , '.' , def name asString.
 		src nextPut: $;.
 		entries add: src contents].
 	self ___emitTable___: '___methodCodeTable___' entries: entries category: 'Grail-Tracebacks' emitter: e
@@ -6464,12 +6897,27 @@ ClassDefAst >> printSmalltalkRuntimeWith: e [
 	  savedCellRebindable
 	  savedEnclosingClassCtx savedScopeForMethods savedScopeForBody
 	  savedMethodBodyEmit savedMethodDynamicLocals readInOrder earlyDecorated
-	  clsVar superclass entryDepth |
+	  clsVar superclass entryDepth callerDecorates bindsModuleHere callerGuards |
 	clsVar := [e var: self ___stVarName___].
 	entryDepth := e depth.
+	"Built as an IR helper whose CALLER applies the class decorators (#2387,
+	ClassBuildIREmitter >> leavesDecoratorsToCaller): the helper answers the
+	UNDECORATED class, and the decorators, the closure cells' second emit and
+	the binding are the caller's.  False on the text arm, whose emit is
+	unchanged by it."
+	callerDecorates := e leavesDecoratorsToCaller.
+	"Built as the IR helper of a MODULE-LEVEL class statement (P4.4b,
+	ClassBuildIREmitter >> leavesModuleStatementToCaller): the canonical-class
+	probe and its guard, the end-of-build mark, the register, the overlay reset
+	and the module binding are the statement's, around the helper send
+	(ClassDefAst >> ___emitIRModuleClassStatementOn___:).  False on the text
+	arm, whose emit is unchanged by it."
+	callerGuards := e leavesModuleStatementToCaller.
+	bindsModuleHere := self ___bindsClassNameToModule___
+		and: [callerDecorates not and: [callerGuards not]].
 	"Every class-body statement is emitted as text, wherever the class is:
-	inline in a module body or doit, inside a method's text, or in a
-	method-local class's compiled-text helper."
+	inline in a module body or doit, inside a method's text, or under a
+	method-local class's IR helper."
 	importlib ___irCensusOn___ ifTrue: [
 		importlib ___irCensusStatements: body body prefix: 'cs:' def: name asString].
 	methodDefs := self instanceMethodDefs.
@@ -7098,11 +7546,13 @@ ClassDefAst >> printSmalltalkRuntimeWith: e [
 	Smalltalk block temps are visible to the nested blocks the body emits."
 	"A class bound to a local of the enclosing def is built in a block temp of
 	its own too, and bound only at the end (___buildsIntoBlockTemp___)."
-	(self ___bindsClassNameToModule___ or: [self ___classBlockNeedsTemps___
+	"Not for a ``global''-declared class whose caller decorates and binds it:
+	the helper then builds it in its own method temp, which it answers."
+	(bindsModuleHere or: [self ___classBlockNeedsTemps___
 		or: [self ___buildsIntoBlockTemp___]]) ifTrue: [
 		| temps |
 		temps := OrderedCollection new.
-		(self ___bindsClassNameToModule___ or: [self ___buildsIntoBlockTemp___]) ifTrue: [
+		(bindsModuleHere or: [self ___buildsIntoBlockTemp___]) ifTrue: [
 			temps add: self ___stVarName___].
 		temps addAll: self ___classBodyHelperTemps___.
 		temps addAll: self ___classHeaderTemps___.
@@ -7110,7 +7560,7 @@ ClassDefAst >> printSmalltalkRuntimeWith: e [
 			temps add: self ___executionRecordExpression___].
 		e openValueBlock: temps.
 	].
-	(self isModuleScopeClassDef) ifTrue: [
+	(self isModuleScopeClassDef and: [callerGuards not]) ifTrue: [
 		"Canonical-class fast path (docs/Persistent_Modules_and_Classes.md):
 		probe the committed registry first -- a hit binds the final
 		(post-decorator) object with ZERO compiles, so a warm import never
@@ -8086,6 +8536,7 @@ ClassDefAst >> printSmalltalkRuntimeWith: e [
 							with: {[e plainSymbol: 'withAll:']. [e integer: 0]. [
 								e compactBraceArray: {[
 									e compactBraceArray: (attrs collect: [:nm | [e string: nm]])]}]}]]]}]] value.
+	self ___emitQualnameStoreOn___: e.
 	"__prepare__(name, bases, **kwds) is handed the header: the RESOLVED bases
 	when there are several (the list the storage-base choice saw), the sole base
 	as written (its substitution happens in ___subclass___, and the runtime
@@ -8385,22 +8836,6 @@ ClassDefAst >> printSmalltalkRuntimeWith: e [
 		through their OWN printSmalltalkOn:, so try/except/finally and loop
 		codegen is not re-derived here."
 		flushPendingBefore value: body body size + 1.
-		"A class-body statement whose target is an ATTRIBUTE or SUBSCRIPT
-		(``cls.foo = property()'', ``Inner.x = 1'') -- not a bare NAME, so it is
-		not a class attribute and was previously DROPPED.  CPython runs it at
-		class-definition time, mutating a nested class or other object; emit it as
-		a runtime statement here (after nested classes are built, so the target
-		name resolves).  test_propertys PropertyUnreachableAttributeNoName does
-		``cls.foo = property()`` at class-body level."
-		body body doWithIndex: [:stmt :pos |
-			(self ___isClassBodyAttributeAssign___: stmt) ifTrue: [
-				| bound |
-				bound := IdentitySet new.
-				firstBinding keysAndValuesDo: [:nm :p |
-					p < pos ifTrue: [bound add: nm]].
-				CallAst classBodyBoundNames: bound.
-				e statementNode: stmt.
-				e newline]].
 		"The nonlocal writes used to be a THIRD pass here, after every class
 		attribute was initialised.  They are now flushed at their own source
 		position by flushPendingBefore, with the global writes and the other
@@ -8644,33 +9079,8 @@ ClassDefAst >> printSmalltalkRuntimeWith: e [
 	-- an unconditional overwrite here wiped it (Outer.A vanished)."
 	self ___emitHolderInitOn___: e.
 
-	"``__qualname__'' when this class is nested: the dotted path CPython gives
-	it, read off the lexical scope stack -- ``Outer.Inner'', ``fn.<locals>.C'',
-	``Outer.meth.<locals>.C''.  object class >> __qualname__ looks for exactly
-	this holder entry and falls back to the bare name, so a top-level class needs
-	no store and gets none (the prefix is nil).
-
-	This replaced a store the PARENT emitted after each nested class's emit,
-	built from the parent's own runtime ``__qualname__''.  Three things were
-	wrong with that and are right here: it ran BEFORE the parent's own qualname
-	was stamped, so a doubly-nested class read the short answer; it selected
-	direct ClassDefAst children only, so a class under a class-body ``if'' got
-	nothing; and it had to guard on the target still being a class, because it
-	ran after the nested DECORATORS and ``@member'' on a nested enum class
-	returns a marker with no holder.  Emitted here it precedes the decorator
-	loop, which is also where CPython stamps it -- a decorator that returns
-	something else never receives the qualname in CPython either."
-	"A class whose name the enclosing function declares ``global'' binds at
-	module level and so has the BARE qualname -- CallAst ___qualnameFor___:name:
-	applies that rule for a def, and the prefix walk alone does not.
-	``def f(): global Bad; class Bad: ...'' reported ``f.<locals>.Bad'', so
-	pickle refused it as a local object (test_pickle's test_evil_* tests)."
-	((CallAst ___isGlobalDeclaredScope___: self)
-		ifTrue: [nil]
-		ifFalse: [CallAst ___qualnamePrefixBefore___: self]) ifNotNil: [:prefix |
-		e statement: [
-			e send: #'___classHolderAttrStore___:put:' env: 1 to: clsVar
-				with: {[e symbol: '___qualname___']. [e string: prefix , '.' , name asString]}]].
+	"``__qualname__'' is stamped BEFORE THE BODY RUNS, beside __firstlineno__
+	-- see ___emitQualnameStoreOn___."
 	"A class made by exec() records the namespace it was made in: its methods'
 	__globals__ is that dict in CPython, and get_type_hints resolves a string
 	annotation there (test_typing test_default_globals).  Module-built classes
@@ -9350,6 +9760,10 @@ ClassDefAst >> printSmalltalkRuntimeWith: e [
 	to the next one out (A).  Iterating decorator_list in REVERSE
 	order yields that semantics: each iteration evaluates one
 	decorator and re-assigns the result to the class name."
+	"Not when the helper's caller applies them (callerDecorates): CPython
+	applies a class decorator from the frame the class statement runs in, after
+	the class body's frame has returned (#2387)."
+	callerDecorates ifFalse: [
 	decorator_list size to: 1 by: -1 do: [:___i | | deco |
 		deco := decorator_list at: ___i.
 		"At the decorator's own line (#1406) -- the class line was used."
@@ -9361,7 +9775,7 @@ ClassDefAst >> printSmalltalkRuntimeWith: e [
 					e send: #'value:value:' env: nil
 						to: [e parenthesizedNode: deco]
 						with: {[e braceArray: {clsVar}]. [e nilLiteral]}]]].
-	]
+	]]
 	] ensure: [CallAst inDecoratorEmit: (savedDecoFlag == true)]] value.
 	"CLOSURE CELLS (second emit).  See ___emitClosureCellStoresOn:className:saved:savedWrite:
 	-- the FIRST emit happens before the metaclass hook so a method that RUNS
@@ -9369,11 +9783,17 @@ ClassDefAst >> printSmalltalkRuntimeWith: e [
 	after the decorator loop so the self-name cell holds the FINAL, decorated
 	class object.  Idempotent: the same blocks, and the captured sets are
 	IdentitySets."
-	self
-		___emitClosureCellStoresOn: e
-		className: self ___stVarName___
-		saved: savedCapturedNames
-		savedWrite: savedCapturedWriteNames.
+	"When the caller applies the decorators it makes this emit too, after
+	them, so it is handed the names the cells are stored for (ClassDefAst >>
+	___emitIRCallerClassCellsOn___:...)."
+	callerDecorates
+		ifTrue: [e callerCellNames: { CallAst classCapturedNames. CallAst classCapturedWriteNames }]
+		ifFalse: [
+			self
+				___emitClosureCellStoresOn: e
+				className: self ___stVarName___
+				saved: savedCapturedNames
+				savedWrite: savedCapturedWriteNames].
 	CallAst classCapturedNames: savedCapturedNames.
 	CallAst classCapturedWriteNames: savedCapturedWriteNames.
 	CallAst classNeedsClassCell: savedNeedsClassCell.
@@ -9399,8 +9819,11 @@ ClassDefAst >> printSmalltalkRuntimeWith: e [
 	corrupt it.  The ONE per-import side effect a warm reuse must still run
 	is dropping this class's stale session-local attr overlay, so a re-run
 	of the module body does not inherit the previous run's ``Cls.x = v''
-	state; emitted OUTSIDE the guard (no-op with the flag off)."
-	(self isModuleScopeClassDef) ifTrue: [
+	state; emitted OUTSIDE the guard (no-op with the flag off).
+
+	Not in an IR helper whose caller guards (callerGuards): the statement
+	makes all of this, around the helper send, after the decorators."
+	(self isModuleScopeClassDef and: [callerGuards not]) ifTrue: [
 		"Still INSIDE the canonical guard: register the final (post-metaclass,
 		post-decorator) object under (module, qualname), then close the guard."
 		"END OF THE BUILD, and it must come after the decorators: from here on a
@@ -9429,8 +9852,9 @@ ClassDefAst >> printSmalltalkRuntimeWith: e [
 			e statement: [e send: #'___grailSeedTransientClassAttrs___' env: 1 to: clsVar]].
 	].
 	"The module BINDING closes the block, so it runs for the
-	global-declared case too -- where no canonical guard was opened."
-	(self ___bindsClassNameToModule___) ifTrue: [
+	global-declared case too -- where no canonical guard was opened.  Not
+	when the caller decorates the class: it binds it too, after them."
+	bindsModuleHere ifTrue: [
 		"NOT a bare ``self'': inside a user class METHOD self is the Python
 		instance, not the module, so a method declaring ``global C'' would
 		hang the class off the instance.  ___moduleStoreReceiverExpr___

@@ -2466,6 +2466,81 @@ builtins >> ___checkStringPresentation___: aParsedSpec [
 ]
 
 { #category : 'Grail-Built-in Functions' }
+builtins >> ___classBodyLocals___: thunkPairs forClass: aClass [
+	"Backing for the CLASS-BODY locals()/vars() rewrite (CallAst >>
+	___emitClassBodyLocalsWith___:): the class namespace as it stands at the
+	call, as a ClassBodyLocals, so a write through it binds a class attribute.
+
+	CPython's answer is the namespace itself, so it lists every name the body
+	has bound so far, in the order the body first bound it.  Two sources make
+	that up here, because Grail's class body is not a namespace:
+
+	  * the NAMES and their ORDER come from the class's binding record
+	    (object >> ___classBodyBindingOrder___), which every class-body binding
+	    adds to as it runs: a statement's store, a def, a nested class, a store
+	    inside a ``try'', ``for'' or ``except'', a write through an earlier
+	    locals(), and a ``del'' taking one out again;
+	  * the VALUES come from thunkPairs -- {name. [read]} for each name a
+	    statement before the call binds, the read codegen compiles for that
+	    name, which knows what a def or a nested class reads as -- and, for a
+	    name no statement before the call binds, from the class's own holder,
+	    where every other class-body binding lands.
+
+	A thunk runs only for a name the record lists, so a name the body has
+	deleted is not read at all: the read would fall through to a module global
+	of the same name, or answer nothing, an attribute's accessor being gone.
+
+	A metaclass's __prepare__ namespace, when the class statement has one and
+	it is a dict (enum.EnumDict is), already holds every binding in CPython's
+	order, and CPython's locals() IS that namespace: so its keys are the names,
+	including the ones __prepare__ seeded it with, which no class-body binding
+	made, and their value is the namespace's own.
+
+	With no record -- no class body of aClass is running -- the thunks are run
+	in turn and every bound one kept, which is what ___buildClassBodyLocals___:
+	forClass: answered.
+
+	The entries go in BEFORE the class is bound, which is what keeps seeding
+	from writing through: ClassBodyLocals >> __setitem__ is the inherited dict
+	store until ___grailBindClass___ runs."
+
+	| d order thunks ns nsKeys |
+	d := ClassBodyLocals ___new___.
+	order := aClass ___classBodyBindingOrder___.
+	ns := aClass ___grailPendingNamespace___.
+	(order ~~ nil and: [ns ~~ nil and: [ns @env0:isKindOf: PyDict]]) ifTrue: [
+		nsKeys := IdentityKeyValueDictionary @env0:new.
+		order := OrderedCollection @env0:new.
+		ns @env0:keysDo: [:k |
+			(k @env0:isKindOf: CharacterCollection) ifTrue: [
+				order @env0:add: k @env0:asString @env0:asSymbol.
+				nsKeys @env0:at: k @env0:asString @env0:asSymbol put: k]]].
+	order == nil
+		ifTrue: [
+			thunkPairs @env0:do: [:pair | | v |
+				v := (pair @env0:at: 2) @env0:value.
+				v == nil ifFalse: [
+					d __setitem__: ((pair @env0:at: 1) @env0:asUnicodeString) _: v]]]
+		ifFalse: [
+			thunks := IdentityKeyValueDictionary @env0:new.
+			thunkPairs @env0:do: [:pair |
+				thunks @env0:at: (pair @env0:at: 1) @env0:asSymbol put: (pair @env0:at: 2)].
+			order @env0:do: [:sym | | thunk v |
+				thunk := thunks @env0:at: sym otherwise: nil.
+				v := thunk == nil
+					ifTrue: [aClass ___classBodyDynamicRead___: sym]
+					ifFalse: [thunk @env0:value].
+				(v == nil and: [nsKeys ~~ nil]) ifTrue: [
+					(nsKeys @env0:at: sym otherwise: nil) ifNotNil: [:k |
+						v := ns @env0:at: k otherwise: nil]].
+				v == nil ifFalse: [
+					d __setitem__: sym @env0:asUnicodeString _: v]]].
+	d ___grailBindClass___: aClass.
+	^ d
+
+]
+
+{ #category : 'Grail-Built-in Functions' }
 builtins >> ___codePointsOf___: aString [
 	"The code points of a Python str, whichever class is carrying it.
 
@@ -3785,8 +3860,11 @@ builtins >> ___grailIsModuleBodyFrameMethod___: aMethod [
 	| home cls |
 	aMethod @env0:isNil ifTrue: [^ false].
 	home := aMethod @env0:homeMethod.
-	(home @env0:isNil or: [home @env0:selector ~~ #'initialize'])
-		ifTrue: [^ false].
+	home @env0:isNil ifTrue: [^ false].
+	"A module body's statement HELPER (ModuleBodySeam, P4.1) runs its
+	statements, so a frame in one is at module scope too."
+	(BaseException @env0:___isModuleStatementHelper___: home) ifTrue: [^ true].
+	home @env0:selector ~~ #'initialize' ifTrue: [^ false].
 	cls := home @env0:inClass.
 	cls @env0:isNil ifTrue: [^ false].
 	^ ([cls @env0:categoryOfSelector: #'initialize' environmentId: 1]
@@ -7528,10 +7606,21 @@ builtins >> _exec: positional kw: kwargs [
 	seeding, through an enumeration they may not even implement.
 
 	Leaving such a mapping UNSEEDED is what makes the live read happen: every
-	name then misses the doit scope, and a miss is what reaches the resolver."
+	name then misses the doit scope, and a miss is what reaches the resolver.
+
+	A CLASS BODY'S NAMESPACE IS SEEDED (#2367).  ClassBodyLocals -- what a
+	class body's locals() answers, and what a bare exec() there runs against
+	-- is a dict subclass, but only its WRITES are its own: they bind the class
+	attribute.  It reads from its storage as a dict does, so a copy reads
+	exactly what a live read would.  Read live, it was never seeded, so a
+	``del a'' in the exec'd source found the doit's slot for ``a'' empty and
+	raised NameError, where CPython deletes the class attribute.  Seeded, the
+	delete empties a slot that held a value, and the reflect-back below takes
+	the name out through __delitem__, which unbinds the attribute."
 	self ___requireDictGlobals___: globalsDict.
 	suppliedGlobals @env0:notNil ifTrue: [self ___insertBuiltinsInto___: suppliedGlobals].
-	live := (self ___isPlainCopyableMapping___: localsDict)
+	live := ((self ___isPlainCopyableMapping___: localsDict)
+			@env0:or: [localsDict @env0:class @env0:== ClassBodyLocals])
 		ifTrue: [nil]
 		ifFalse: [self ___requireMappingLocals___: localsDict].
 	"THE GLOBALS ARGUMENT GETS THE SAME TREATMENT.  A dict subclass is a legal
@@ -7558,7 +7647,14 @@ builtins >> _exec: positional kw: kwargs [
 	"Locals on top: a name bound in both resolves to the locals value."
 	((localsDict @env0:== globalsDict) @env0:or: [live @env0:notNil]) @env0:ifFalse: [
 		| globalsOnly |
-		self ___seedDoitScope___: scope from: localsDict.
+		"What the locals seed is recorded with what the globals seeded, on top
+		of it as in the scope, so the reflect-back can tell a locals entry the
+		source deleted from one it never bound: a ``del a'' empties a's slot,
+		and a slot that was never seeded and is empty is no binding at all.
+		Unrecorded, ``exec('del a', g, {'a': 1})'' left 'a' in the locals
+		(#2367)."
+		(self ___seedDoitScope___: scope from: localsDict)
+			@env0:keysAndValuesDo: [:key :value | seeded @env0:at: key put: value].
 		"...but globals() must NOT see them.  The merged scope is the lookup
 		ORDER; globals() is defined to answer the globals mapping ALONE.
 
@@ -8658,6 +8754,31 @@ builtins >> delattr: anObject _: aName [
 ]
 
 { #category : 'Grail-Built-in Functions' }
+builtins >> dir [
+	"dir() with no argument reached as a VALUE: ``builtins.dir()'', a call
+	through an alias, or a module's own ``def dir'' called before it is bound
+	(#2374).  A direct ``dir()'' never comes here -- CallAst compiles it to the
+	scope it lists -- so this used to answer the dir function itself.
+
+	CPython's dir() answers the CALLING frame's names, sorted, so this walks to
+	the innermost Python frame that is not its own, as locals does, and lists
+	what locals() answers there."
+
+	| frame answer |
+
+	frame := BaseException @env0:___liveFrameChain___.
+	[(frame @env0:~~ nil) and: [(frame @env0:~~ None) and: [
+		((sys @env0:___instance___) @env1:___frameName___: frame) @env0:= 'dir']]]
+		whileTrue: [frame := frame @env0:dynamicInstVarAt: #'f_back'].
+	((frame @env0:== nil) or: [frame @env0:== None]) ifTrue: [
+		^ RuntimeError ___signal___: 'dir(): no current frame'].
+	answer := frame f_locals.
+	(answer @env0:isKindOf: PyFrameLocals) ifTrue: [answer := answer ___snapshot___].
+	^ self ___dirOfNamespace___: answer
+
+]
+
+{ #category : 'Grail-Built-in Functions' }
 builtins >> dir: anObject [
 	"Python builtin dir(x) — fixed-arity fast path.
 
@@ -9183,6 +9304,36 @@ builtins >> len: anObject [
 		^ OverflowError ___signal___:
 			'cannot fit ''int'' into an index-sized integer'].
 	^ result
+
+]
+
+{ #category : 'Grail-Built-in Functions' }
+builtins >> locals [
+	"locals() reached as a VALUE: ``builtins.locals()'', ``getattr(builtins,
+	'locals')()'' or a call through an alias.  pytest's assertion rewriting
+	emits ``@py_builtins.locals()'' to explain a failed assert, so without
+	this every failing assert reported an AttributeError instead (#2298).  A
+	direct ``locals()'' never comes here -- CallAst compiles it to the
+	scope's own namespace.
+
+	The counterpart of globals, and found the same way: CPython's locals()
+	answers the CALLING frame's, so this walks to the innermost Python frame
+	that is not its own.  A function frame's f_locals is a live view, and
+	CPython's locals() there answers a fresh dict snapshot (PEP 667), so the
+	view is copied; a module frame's f_locals is its globals mapping, which
+	is also what CPython's locals() answers at module scope."
+
+	| frame answer |
+
+	frame := BaseException @env0:___liveFrameChain___.
+	[(frame @env0:~~ nil) and: [(frame @env0:~~ None) and: [
+		((sys @env0:___instance___) @env1:___frameName___: frame) @env0:= 'locals']]]
+		whileTrue: [frame := frame @env0:dynamicInstVarAt: #'f_back'].
+	((frame @env0:== nil) or: [frame @env0:== None]) ifTrue: [
+		^ RuntimeError ___signal___: 'locals(): no current frame'].
+	answer := frame f_locals.
+	(answer @env0:isKindOf: PyFrameLocals) ifTrue: [^ answer ___snapshot___].
+	^ answer
 
 ]
 
@@ -10049,6 +10200,30 @@ builtins >> type: className _: bases _: namespace kw: classKeywords [
 	newClass @env1:___invokeSetNameHooks___: ownAttrNames @env0:asArray.
 	newClass @env1:___grailInitSubclass___: classKeywords.
 	^ newClass
+
+]
+
+{ #category : 'Grail-Built-in Functions' }
+builtins >> vars [
+	"vars() with no argument reached as a VALUE: ``builtins.vars()'', a call
+	through an alias, or a module's own ``def vars'' called before it is bound
+	(#2374).  A direct ``vars()'' never comes here -- CallAst compiles it to
+	locals() -- so this used to answer the vars function itself.
+
+	CPython's vars() with no argument IS locals(): the CALLING frame's names,
+	found as locals finds them."
+
+	| frame answer |
+
+	frame := BaseException @env0:___liveFrameChain___.
+	[(frame @env0:~~ nil) and: [(frame @env0:~~ None) and: [
+		((sys @env0:___instance___) @env1:___frameName___: frame) @env0:= 'vars']]]
+		whileTrue: [frame := frame @env0:dynamicInstVarAt: #'f_back'].
+	((frame @env0:== nil) or: [frame @env0:== None]) ifTrue: [
+		^ RuntimeError ___signal___: 'vars(): no current frame'].
+	answer := frame f_locals.
+	(answer @env0:isKindOf: PyFrameLocals) ifTrue: [^ answer ___snapshot___].
+	^ answer
 
 ]
 

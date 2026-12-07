@@ -6,7 +6,7 @@ class and run them, so each construct is checked by what it DOES; the
 refusal tests pin the stack discipline and the child-node rule.  The fixture
 tests load tests/python/method_local_class_ir.py on the IR arm and compare
 every check with CPython's answer, and check that the helpers really were
-built through IR -- correct answers from a text helper would prove nothing."
+built through IR."
 Class {
 	#name : 'ClassBuildIREmitterTestCase',
 	#superclass : 'PythonTestCase',
@@ -26,7 +26,6 @@ ClassBuildIREmitterTestCase >> ___fixtureModule___ [
 	(importlib @env1:modules) removeKey: #'mlc_ir' ifAbsent: [].
 	self ___forgetCanonicalModule___: 'mlc_ir'.
 	importlib ___irCodegenForce___: true.
-	importlib ___irClassHelperIRForce___: true.
 	importlib ___irStatsReset___.
 	module := importlib
 		loadModuleFromPath: importlib grailDir , '/tests/python/method_local_class_ir.py'
@@ -195,8 +194,9 @@ ClassBuildIREmitterTestCase >> testLiteralsSendsAndCascades [
 { #category : 'Grail-Tests' }
 ClassBuildIREmitterTestCase >> testTheFixtureAgreesWithCPython [
 	"Every check of method_local_class_ir.py, on the IR arm: CPython's header
-	order, the decorator's own line (#1518), no class-body frame for an error
-	raised while the class is built, and the ordinary declarative bodies."
+	order, the decorator's own line (#1518), the frame a class decorator is
+	applied from (#2387), no class-body frame for an error raised while the
+	class is built, and the ordinary declarative bodies."
 
 	| m r expected bad |
 	m := self ___fixtureModule___.
@@ -205,7 +205,8 @@ ClassBuildIREmitterTestCase >> testTheFixtureAgreesWithCPython [
 	bad := OrderedCollection new.
 	#('header_order' 'decorator_call_lines' 'build_error_frames' 'plain_body'
 	  'captures' 'exception_class' 'slots' 'starred_base'
-	  'init_subclass_keywords' 'class_in_a_method' 'init_subclass_caller') do: [:k |
+	  'init_subclass_keywords' 'class_in_a_method' 'init_subclass_caller'
+	  'decorator_callers' 'nested_decorator_raises') do: [:k |
 		| got want |
 		got := (r @env1:__getitem__: k) @env1:__repr__ @env0:asString.
 		want := (expected @env1:__getitem__: k) @env1:__repr__ @env0:asString.
@@ -244,27 +245,5 @@ ClassBuildIREmitterTestCase >> testTheHelpersWereBuiltThroughIR [
 	self assert: (helpers keys anySatisfy: [:sel | sel endsWith: '_B___:setters:pre:'])
 		description: 'plain_body''s class B did not take its captures and header: '
 			, helpers keys asArray printString
-
-]
-
-{ #category : 'Grail-Tests' }
-ClassBuildIREmitterTestCase >> testTheTextHelperIsTheControl [
-	"GRAIL_IR_CLASS_HELPER=0 (here, its force) keeps every helper compiled from
-	text, which is the A/B control the two backends are compared with."
-
-	| m helpers |
-	importlib ___irCodegenSupported___ ifFalse: [^ self].
-	(importlib @env1:modules) removeKey: #'mlc_ir' ifAbsent: [].
-	self ___forgetCanonicalModule___: 'mlc_ir'.
-	importlib ___irCodegenForce___: true.
-	importlib ___irClassHelperIRForce___: false.
-	m := importlib
-		loadModuleFromPath: importlib grailDir , '/tests/python/method_local_class_ir.py'
-		name: 'mlc_ir'.
-	helpers := self ___helpersOf___: m class.
-	self deny: helpers isEmpty.
-	helpers keysAndValuesDo: [:sel :meth |
-		self deny: (BaseException ___isIRPythonMethod___: meth)
-			description: sel , ' was built through IR with the class helper off']
 
 ]

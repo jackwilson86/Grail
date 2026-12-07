@@ -736,7 +736,13 @@ The walls, in the order they fell:
     `PySequence_Fast` and `PyDict_Keys` / `Values` / `Items`, is a real-layout
     copy (`real_layout_arg`); `np.dtype([('a', 'f8')])` read its list with
     `PyList_GET_ITEM`.  The shim's own modules keep the caller's list:
-    `_bisect.insort` mutates its argument.
+    `_bisect.insort` mutates its argument.  A list's copy remembers the
+    Grail list it was made from (#2301): it comes back from C as that list,
+    and what C changes in it reaches that list when it crosses back or C
+    releases it -- unless Python changed the list meanwhile, when the copy
+    comes back as a new list rather than overwrite either change.
+    rpds-py's `HashTrieMap.fromkeys(keys, [])` answered a new list for
+    every `m[k]`.
 37. **`np.float64(x)` was always 0.0.**  `numpy.float64` subclasses float and
     builds through `PyFloat_Type.tp_new`, which was object's: a zeroed
     object.  `float_tp_new` stores the value at `ob_fval` for a subtype, and a
@@ -924,7 +930,8 @@ Ways around it on the Grail side, measured and closed:
 
 So the general fix is the VM constant.  `INT_MAX_USER_ACTION` also sizes
 `currStkSegments` (`INT_MAX_RECUR = INT_MAX_USER_ACTION * 3`), which is why it
-is a VM change rather than a configuration.
+is a VM change rather than a configuration.  (It was raised to 64 in GemStone
+4.0.0.a8; see Stage 10.)
 
 ## Stage 6 (2026-10-14): a census, and three silent wrong answers
 
@@ -1183,10 +1190,12 @@ Still differing:
 
 ## Stage 10 (2026-10-18): a kernel allowing 64 user actions; the whole census agrees
 
-**This stage needs a GemStone kernel that does not exist in a release yet.**
-It was measured on a private 4.0.0.a5 build with `INT_MAX_USER_ACTION` raised
-from 2 to 64 (`src/interp.ht`). On a released kernel `numpy.random` still
-stops at its third nested user action, as Stage 8 describes.
+This stage was measured on a private 4.0.0.a5 build with `INT_MAX_USER_ACTION`
+raised from 2 to 64 (`src/interp.ht`). **The change shipped in GemStone 4.0.0.a8**
+(build 2026-10-26, Kermit 52150), which is now Grail's floor, and
+`CPythonShimTestCase>>testUserActionsNestSixtyFourDeep` checks the limit in CI.
+On an older kernel `numpy.random` stops at its third nested user action, as
+Stage 8 describes.
 
 With the limit raised, `str` of a dtype agreed at once. Nothing else did.
 Every other remaining case, and two that used to pass, failed on a shim bug.

@@ -18,11 +18,11 @@ stack (at most one node, the body's unterminated last expression) becomes the
 block's last statement, which is its value.
 
 NAMES.  ``var:'' and ``assign:from:'' resolve a name the way the Smalltalk
-compiler resolves it in the text helper: the innermost block's args and temps
+compiler resolves it in the text class build: the innermost block's args and temps
 first (the scopes this backend opens), then the helper method's own args and
 temps (registered on the builder, leafFor:), then the pseudo-variables, then
-the compile symbol list (PyMethodIRBuilder >> globalNamed:, the list the text
-helper is compiled against).  An unknown name raises, as an undeclared
+the compile symbol list (PyMethodIRBuilder >> globalNamed:, the list a
+class build's text is compiled against).  An unknown name raises, as an undeclared
 identifier fails the text compile.
 
 CHILD NODES.  ``expressionNode:'' and ``parenthesizedNode:'' answer, in order:
@@ -38,10 +38,10 @@ CHILD NODES.  ``expressionNode:'' and ``parenthesizedNode:'' answer, in order:
     >> ___emitClassBodyValueWith___:), which reaches this emitter through
     the builder (PyMethodIRBuilder >> classBuildEmitter) and resolves the
     class under construction and every other name exactly as the text
-    helper's compile does (var:).  A METHOD DECORATOR's expression is built
+    class build's compile does (var:).  A METHOD DECORATOR's expression is built
     the same way (plan P3.3c), its names read through the description the
     text shares there (NameAst >> ___emitMethodDecoratorValueWith___:).
-    ClassDefAst >> ___irClassHelperTextReason___: admits only the shapes
+    ClassDefAst >> ___irClassHelperReason___: admits only the shapes
     that holds for, so an expression the def predicates do not find
     IR-eligible HERE, in the class-body context, is an invariant failure: it raises, and the enclosing method falls back to text
     as any IR emit error does.
@@ -82,7 +82,10 @@ Class {
 		'decorators',
 		'carried',
 		'helperLocals',
-		'carriedCells'
+		'carriedCells',
+		'leavesDecoratorsToCaller',
+		'callerCellNames',
+		'leavesModuleStatementToCaller'
 	],
 	#category : 'Grail-Parser'
 }
@@ -147,7 +150,7 @@ ClassBuildIREmitter >> ___closeValueBlock___: aKind [
 { #category : 'Grail-private' }
 ClassBuildIREmitter >> ___env___: anEnvOrNil [
 	"The environment a send dispatches in: nil is the helper's own, env 1, as
-	an unprefixed send in the text helper is."
+	an unprefixed send in the text class build is."
 
 	^ anEnvOrNil ifNil: [1]
 
@@ -290,8 +293,12 @@ ClassBuildIREmitter >> ___valueDef___: aDef [
 			on: Error do: [:ex | ex return: '?'].
 		^ self error: 'ClassBuildIREmitter: a def built as a value in the class body is not IR-eligible: '
 			, r printString , ' (' , detail , ')'].
+	"A decorator that reads the def's own name (``@x.setter def x'' in a
+	class-body ``if'') is evaluated before the def is made, as for a nested
+	def (plan P3.7)."
 	aDef ___needsPreEvaluatedDecorators___ ifTrue: [
-		^ self error: 'ClassBuildIREmitter: a def built as a value whose decorator reads its own name'].
+		aDef ___emitIRPreEvaluatedDecoratedOn___: builder leaf: leaf.
+		^ self ___rest___].
 	fn := aDef ___emitIRNestedFunctionValueOn___: builder.
 	builder atNode: aDef.
 	builder add: (builder assign: leaf from: fn).
@@ -375,6 +382,24 @@ ClassBuildIREmitter >> builder [
 	"The PyMethodIRBuilder the helper is built on."
 
 	^ builder
+
+]
+
+{ #category : 'Grail-children' }
+ClassBuildIREmitter >> callerCellNames [
+	"{ captured names. written names } of the class this helper builds, as the
+	walk left them for the closure cells' post-decorator emit, which the
+	CALLER makes when it applies the decorators (leavesDecoratorsToCaller);
+	nil until the walk has run, and for a helper whose walk makes that emit."
+
+	^ callerCellNames
+
+]
+
+{ #category : 'Grail-children' }
+ClassBuildIREmitter >> callerCellNames: aPair [
+
+	callerCellNames := aPair
 
 ]
 
@@ -598,6 +623,48 @@ ClassBuildIREmitter >> integer: anInteger [
 ]
 
 { #category : 'Grail-children' }
+ClassBuildIREmitter >> leavesDecoratorsToCaller [
+	"Does this helper's CALLER apply the class's decorators (#2387)?  Set by
+	ClassDefAst >> ___irBuildClassHelper___:carrying:pre:on:nested: for a
+	decorated class: CPython applies a class decorator from the frame the
+	class statement runs in, after the class body's frame -- this helper --
+	has returned.  The walk then leaves the decorators, the closure cells'
+	post-decorator emit and a module binding out of the helper, which answers
+	the undecorated class."
+
+	^ leavesDecoratorsToCaller == true
+
+]
+
+{ #category : 'Grail-children' }
+ClassBuildIREmitter >> leavesDecoratorsToCaller: aBoolean [
+
+	leavesDecoratorsToCaller := aBoolean
+
+]
+
+{ #category : 'Grail-children' }
+ClassBuildIREmitter >> leavesModuleStatementToCaller [
+	"Does this helper build a MODULE-LEVEL class whose statement makes the rest
+	(P4.4b)?  Set by ClassDefAst >> ___irBuildClassHelper___:...module: for a
+	class written at the top of a module body.  The walk then leaves out the
+	canonical-class probe and its guard, the end-of-build mark, the register,
+	the overlay reset and the module binding; the helper mints the class, runs
+	its body, the metaclass and __init_subclass__, and answers it undecorated
+	(ClassDefAst >> ___emitIRModuleClassStatementOn___:)."
+
+	^ leavesModuleStatementToCaller == true
+
+]
+
+{ #category : 'Grail-children' }
+ClassBuildIREmitter >> leavesModuleStatementToCaller: aBoolean [
+
+	leavesModuleStatementToCaller := aBoolean
+
+]
+
+{ #category : 'Grail-children' }
 ClassBuildIREmitter >> mapDecorator: aNode of: anOwner do: aBlock [
 	"Stamp the decorator's node, so the send aBlock builds -- the decorator's
 	application -- is attributed to the decorator's own line (#1406, #1518).
@@ -808,7 +875,7 @@ ClassBuildIREmitter >> statementNode: anAst [
 	through this emitter), and a bare name it binds goes to the class's
 	definitional store (AbstractNode >> ___emitIRClassBodyRuntimeStoreOf___:
 	from:on:), which is where the text's class-body branches send it.
-	ClassDefAst >> ___irClassHelperTextReason___: admits only the statements
+	ClassDefAst >> ___irClassHelperReason___: admits only the statements
 	that holds for, so one the def predicates do not find IR-eligible HERE is
 	an invariant failure: it raises, and the enclosing method falls back to
 	text as any IR emit error does."
